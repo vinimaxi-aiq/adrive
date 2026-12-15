@@ -35,6 +35,17 @@
       "justMyCode": true
     },
     {
+      "name": "adrive: Find Latest APK",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/adrive.py",
+      "args": ["find-latest-apk", "--variant", "release"],
+      "console": "integratedTerminal",
+      "cwd": "${workspaceFolder}",
+      "envFile": "${workspaceFolder}/.env",
+      "justMyCode": true
+    },
+    {
       "name": "adrive: Download Latest & Verify",
       "type": "debugpy",
       "request": "launch",

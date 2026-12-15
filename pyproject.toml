@@ -1,0 +1,24 @@
+# Copyright (C) 2026 Lenovo
+# All Rights Reserved.
+# Lenovo Confidential Restricted.
+
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "adrive"
+version = "2.0.0"
+description = "Artifactory REST CLI for discovering, downloading, verifying, and uploading Android build artifacts"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "requests>=2.31.0",
+    "python-dotenv>=1.0.0",
+]
+
+[project.scripts]
+adrive = "adrive.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["adrive*"]
