@@ -1,0 +1,6 @@
+{
+  "python.terminal.activateEnvironment": true,
+  "debug.inlineValues": "on",
+  "files.trimTrailingWhitespace": true,
+  "files.insertFinalNewline": true
+}

@@ -1,0 +1,108 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "adrive: List Artifacts",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/adrive.py",
+      "args": ["list"],
+      "console": "integratedTerminal",
+      "cwd": "${workspaceFolder}",
+      "envFile": "${workspaceFolder}/.env",
+      "justMyCode": true
+    },
+    {
+      "name": "adrive: List Artifacts (Android 16)",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/adrive.py",
+      "args": ["list", "--android-version", "16"],
+      "console": "integratedTerminal",
+      "cwd": "${workspaceFolder}",
+      "envFile": "${workspaceFolder}/.env",
+      "justMyCode": true
+    },
+    {
+      "name": "adrive: Find Latest Fastboot",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/adrive.py",
+      "args": ["find-latest"],
+      "console": "integratedTerminal",
+      "cwd": "${workspaceFolder}",
+      "envFile": "${workspaceFolder}/.env",
+      "justMyCode": true
+    },
+    {
+      "name": "adrive: Download Latest & Verify",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/adrive.py",
+      "args": ["download", "--last", "--verify", "--if-newer"],
+      "console": "integratedTerminal",
+      "cwd": "${workspaceFolder}",
+      "envFile": "${workspaceFolder}/.env",
+      "justMyCode": true
+    },
+    {
+      "name": "adrive: Download by URL to Folder",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/adrive.py",
+      "args": [
+        "download",
+        "--download-url",
+        "${input:downloadUrl}",
+        "--out-dir",
+        "${input:outDir}",
+        "--verify",
+        "--if-newer"
+      ],
+      "console": "integratedTerminal",
+      "cwd": "${workspaceFolder}",
+      "envFile": "${workspaceFolder}/.env",
+      "justMyCode": true
+    },
+    {
+      "name": "adrive: Verify Local Build",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/adrive.py",
+      "args": ["verify", "${input:localFile}"],
+      "console": "integratedTerminal",
+      "cwd": "${workspaceFolder}",
+      "envFile": "${workspaceFolder}/.env",
+      "justMyCode": true
+    },
+    {
+      "name": "adrive: Upload Artifact",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/adrive.py",
+      "args": ["upload", "${input:localFile}"],
+      "console": "integratedTerminal",
+      "cwd": "${workspaceFolder}",
+      "envFile": "${workspaceFolder}/.env",
+      "justMyCode": true
+    }
+  ],
+  "inputs": [
+    {
+      "id": "localFile",
+      "type": "promptString",
+      "description": "Path to the local build file"
+    },
+    {
+      "id": "downloadUrl",
+      "type": "promptString",
+      "description": "Artifactory download_url from find-latest output"
+    },
+    {
+      "id": "outDir",
+      "type": "promptString",
+      "description": "Destination folder for the downloaded build",
+      "default": "./builds"
+    }
+  ]
+}
