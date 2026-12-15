@@ -37,11 +37,13 @@ Run the installer script from the repository root:
 ```
 
 This script:
-1. Installs dependencies from `requirements.txt` (`requests`, `python-dotenv`) and registers the package.
+1. Creates an isolated virtual environment in `.venv/` (avoiding PEP 668 `externally-managed-environment` errors on Debian/Ubuntu) and installs `adrive` with its dependencies (`requests`, `python-dotenv`).
 2. Creates `~/.local/bin` (or `/localrepo/$USER/.local/bin` over SSH).
-3. Marks `adrive.py` executable and symlinks it to `~/.local/bin/adrive`.
+3. Symlinks `.venv/bin/adrive` to `~/.local/bin/adrive`.
 4. Adds `~/.local/bin` to `PATH` in `~/.bashrc` (and `~/.zshrc` if present).
 5. Verifies `~/.local/bin/adrive --help` succeeds.
+
+*(If `python3 -m venv` is not installed on Debian/Ubuntu, run `sudo apt install python3-venv` first, or use `pipx install -e .`.)*
 
 Reload your shell (or open a new terminal) and verify from any directory:
 

@@ -6,6 +6,7 @@
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+VENV_DIR="$SCRIPT_DIR/.venv"
 
 if [ -n "$SSH_CLIENT" ] || [ -n "$SSH_TTY" ]; then
     directory="/localrepo/$USER/.local/bin"
@@ -14,22 +15,24 @@ else
 fi
 directory="${directory%/}"
 
-function install_deps() {
+function setup_venv_and_deps() {
     if ! command -v python3 >/dev/null 2>&1; then
         echo "Error: python3 is required but not found in PATH." >&2
         exit 1
     fi
 
-    if python3 -m pip --version >/dev/null 2>&1; then
-        if [ -f "$SCRIPT_DIR/requirements.txt" ]; then
-            python3 -m pip install --user -r "$SCRIPT_DIR/requirements.txt"
+    if [ ! -d "$VENV_DIR" ]; then
+        echo "Creating virtual environment at $VENV_DIR..."
+        if ! python3 -m venv "$VENV_DIR"; then
+            echo "Error: failed to create venv. On Debian/Ubuntu, install python3-venv (e.g. 'sudo apt install python3-venv') or use 'pipx install -e .'." >&2
+            exit 1
         fi
-        if [ -f "$SCRIPT_DIR/pyproject.toml" ]; then
-            python3 -m pip install --user --no-deps -e "$SCRIPT_DIR" >/dev/null 2>&1 || true
-        fi
-    else
-        echo "Warning: pip not found; please install dependencies from requirements.txt manually." >&2
     fi
+
+    if [ -f "$SCRIPT_DIR/requirements.txt" ]; then
+        "$VENV_DIR/bin/pip" install -r "$SCRIPT_DIR/requirements.txt"
+    fi
+    "$VENV_DIR/bin/pip" install --no-deps -e "$SCRIPT_DIR"
 }
 
 function create_directory() {
@@ -40,7 +43,7 @@ function create_directory() {
 
 function create_symlink() {
     chmod +x "$SCRIPT_DIR/adrive.py"
-    ln -sf "$SCRIPT_DIR/adrive.py" "$directory/adrive"
+    ln -sf "$VENV_DIR/bin/adrive" "$directory/adrive"
 }
 
 function add_path_to_rc() {
@@ -74,7 +77,7 @@ function verify_install() {
 }
 
 function install() {
-    install_deps
+    setup_venv_and_deps
     create_directory
     create_symlink
     export_shortcut
