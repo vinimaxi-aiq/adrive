@@ -1,139 +1,152 @@
-# adrive - A Simple Artifactory CLI
+# adrive - Artifactory Build CLI
 
-A Python command-line interface for interacting with Artifactory. This tool simplifies uploading, listing,
-and downloading artifacts from the `scratch_US` repository.
+A modular Python command-line tool for discovering, downloading, verifying, and uploading Android build artifacts on JFrog Artifactory.
+
+## Project Structure
+
+```text
+adrive/
+  __init__.py     Package exports and version
+  cli.py          Argument parser and command dispatch
+  config.py       Environment/CLI configuration and auth helpers
+  discovery.py    Artifact listing, SHA-1 search, and latest fastboot discovery
+  extract.py      Archive extraction helpers
+  transfer.py     Parallel/single-stream upload and download with progress bar
+  verify.py       SHA-256 / SHA-1 / MD5 checksum verification
+adrive.py         Executable CLI entrypoint
+install.sh        Linux/macOS symlink and dependency installer
+requirements.txt  Python package dependencies
+.env.example      Environment variable template
+.vscode/          VS Code debugpy launch configurations and editor settings
+```
 
 ## Prerequisites
 
-*   Python 3
+* Python 3.10+
+* Dependencies listed in `requirements.txt` (`requests`)
 
-## Installation
+Install dependencies:
 
-To install the tool and use it globally, run the `install.sh` script:
+```bash
+pip install -r requirements.txt
+```
+
+## Installation (Linux / macOS)
+
+To install `adrive` globally and install dependencies:
 
 ```bash
 ./install.sh
 ```
 
-This script performs the following actions:
-1.  Creates a directory at `/localrepo/$USER/.local/bin/` (if it doesn't exist).
-2.  Creates a symbolic link from `adrive.py` to that directory.
-3.  Updates your `~/.bashrc` to include the new directory in your `PATH`.
-
-After running the script, restart your terminal or source your `.bashrc`. You can then use the `adrive` command directly.
+This script:
+1. Installs Python dependencies from `requirements.txt` (if `pip` is available).
+2. Creates `~/.local/bin/` (or `/localrepo/$USER/.local/bin/` over SSH).
+3. Marks `adrive.py` executable and symlinks it to `adrive` in that directory.
+4. Appends the directory to `PATH` in `~/.bashrc`.
 
 ## Configuration
 
-Before using the tool, you must set the following environment variables with your Artifactory credentials:
+No Artifactory URLs, repositories, or credentials are hardcoded. Set the required environment variables in your shell or copy `.env.example` to `.env`:
 
-*   `ARTIFACTORY_USER`: Your Artifactory username.
-*   `ARTIFACTORY_API_KEY`: Your Artifactory API key.
-
-You can set these in your shell.
+* `ARTIFACTORY_USER` (required): Your Artifactory username.
+* `ARTIFACTORY_API_KEY` (required): Your Artifactory API key.
+* `ARTIFACTORY_URL` (required unless `--url` is passed): Base Artifactory URL (e.g. `https://artifactory.example.com/artifactory`).
+* `ARTIFACTORY_REPO` (required unless `--repo` is passed): Target device repository (e.g. `device_US`).
+* `ARTIFACTORY_ANDROID_VERSION` (optional): Default Android version folder inside the repository (defaults to `17`; override with `--android-version 16`).
 
 ```bash
 export ARTIFACTORY_USER="your_username"
 export ARTIFACTORY_API_KEY="your_api_key"
+export ARTIFACTORY_URL="https://artifactory.example.com/artifactory"
+export ARTIFACTORY_REPO="device_US"
+export ARTIFACTORY_ANDROID_VERSION="17"
 ```
 
 ## Usage
 
-Run the script using Python (or `adrive` if installed):
-
 ```bash
-python adrive.py <command> [options]
-```
-# OR
-```bash
-adrive <command> [options]
+python adrive.py [--url URL] [--repo REPO] [--android-version VERSION] <command> [options]
 ```
 
 ### Commands
 
-#### 1. Upload
+#### 1. Find Latest Fastboot (`find-latest`)
 
-Uploads a local file to the Artifactory repository. The tool automatically appends a short SHA1 hash to the filename to ensure uniqueness.
+Walks build folders matching `A{android_version}*` (e.g. `A17*` for Android 17, `A16*` for Android 16) from newest to oldest under `{repo}/{android_version}` until it finds a matching fastboot archive (`fastboot*.tar.gz` by default). Prioritizes `userdebug` over `user`, and `cid50` over `cid0`.
 
-**Syntax:**
+Step-by-step discovery findings (folders scanned, skipped folders, chosen build version, submission `lastModified` timestamp, variant, CID, and size) are printed to `stderr`, while the structured result is printed as JSON to `stdout` so it can be piped directly into `download`.
+
 ```bash
-python adrive.py upload [options] <file>
+python adrive.py find-latest --repo device_US
+python adrive.py find-latest --repo device_US --variant secure
+python adrive.py find-latest --repo device_US --android-version 16 --text
 ```
 
 **Options:**
-*   `file`: The local file to upload (required).
-*   `--dest-path`: The destination path inside the repository. Defaults to your `ARTIFACTORY_USER` name if omitted.
-*   `--filename`: Override the filename stored in Artifactory.
+* `--pattern`: Filename glob pattern (default: `fastboot*.tar.gz`).
+* `--variant`: Build variant to match (e.g. `userdebug`, `user`, `secure`). When omitted, defaults to `userdebug` with fallback to `user`. When specified, only builds matching that variant are accepted, walking older build folders if the newest folder lacks it.
+* `--path`: Optional subpath under the Android version folder.
+* `--json`: Output JSON (default).
+* `--text`: Output human-readable text instead of JSON.
 
-**Examples:**
+#### 2. Download (`download`)
 
-Upload to your user folder:
-```bash
-python adrive.py upload my_app.apk
-```
-
-Upload to a specific folder:
-```bash
-python adrive.py upload --dest-path "team/builds" my_app.apk
-```
-
-#### 2. List
-
-Lists files in a specific path within the repository.
-
-**Syntax:**
-```bash
-python adrive.py list [options]
-```
+Downloads an artifact with a live progress bar (using 4 parallel range-request threads for files `>= 10 MB`, or single-stream with resume support for smaller files) and prints target metadata, submission timestamp, and verification status.
 
 **Options:**
-*   `--path`: The path in the repository to list. Defaults to your `ARTIFACTORY_USER` name if omitted.
+* `--path`: Subpath under the Android version folder.
+* `--name`: Exact filename.
+* `--id`: SHA-1 hash (searches the entire repository).
+* `--last`: Download the most recently modified file in the resolved path.
+* `--download-url`: Full `download_url` (e.g. from `find-latest` JSON).
+* `--item-path`: Full `path` inside the repository (e.g. from `find-latest` JSON).
+* `--from-json`: Path to a `find-latest` JSON file, or `-` to read from `stdin`.
+* `--out`: Output file path or directory.
+* `--out-dir`: Designated output directory (created automatically; preserves the remote filename).
+* `--verify`: Verify downloaded file SHA-256 / SHA-1 against Artifactory.
+* `--if-newer`: Skip download if the local file's SHA-1 already matches the remote artifact.
+* `--extract`: Extract downloaded archive files.
 
 **Examples:**
 
-List files in your user folder:
+Pipe `find-latest` directly into `download` and verify:
 ```bash
-python adrive.py list
+python adrive.py find-latest --repo device_US | python adrive.py download --from-json - --out-dir ./builds --verify --if-newer
 ```
 
-List files in a specific folder:
+Download from a `download_url` into a designated folder:
 ```bash
-python adrive.py list --path "team/builds"
+python adrive.py download --download-url "https://artifactory.example.com/artifactory/device_US/17/..." --out-dir ./builds --verify --if-newer
 ```
 
-#### 3. Download
+#### 3. Verify (`verify`)
 
-Downloads an artifact from the repository. You can identify the file by name, SHA1 ID, or simply request the latest file.
+Verifies an existing local file against Artifactory's stored SHA-256 / SHA-1 / MD5 checksum.
 
-**Syntax:**
 ```bash
-python adrive.py download [options]
+python adrive.py verify ./builds/fastboot_example.tar.gz --repo device_US --path "A170XX.1/device_g/userdebug/intcfg_test-keys"
 ```
 
-**Options:**
-*   `--path`: The path in the repository where the file is located. Defaults to your `ARTIFACTORY_USER` name if omitted (unless using `--id`).
-*   `--name`: The exact filename to download.
-*   `--id`: The SHA1 hash of the file. This searches the entire repository, so `--path` is ignored.
-*   `--last`: Download the most recently modified file in the specified path.
-*   `--out`: The local output filename. Defaults to the artifact name.
+#### 4. List (`list`)
 
-**Examples:**
+Lists files under `{repo}/{android_version}/{path}` with size, SHA-1, and `lastModified`.
 
-Download a specific file from your user folder:
 ```bash
-python adrive.py download --name "my_app__a1b2c3d4.apk"
+python adrive.py list --repo device_US
+python adrive.py list --repo device_US --android-version 16
 ```
 
-Download the latest file from your user folder:
+#### 5. Upload (`upload`)
+
+Uploads a local file with an appended short SHA-1 suffix.
+
 ```bash
-python adrive.py download --last
+python adrive.py upload --repo device_US --dest-path "team/builds" my_app.apk
 ```
 
-Download a file by its SHA1 hash (searches everywhere):
-```bash
-python adrive.py download --id "a1b2c3d4e5f6..."
-```
+## Debugging in VS Code
 
-Download to a specific local file:
-```bash
-python adrive.py download --last --out "latest_build.apk"
-```
+1. Copy `.env.example` to `.env` and fill in `ARTIFACTORY_USER`, `ARTIFACTORY_API_KEY`, `ARTIFACTORY_URL`, and `ARTIFACTORY_REPO` (`.env` is gitignored).
+2. Open any file in `adrive/` (e.g. `adrive/discovery.py` or `adrive/transfer.py`) and set breakpoints.
+3. Open **Run and Debug** (`Ctrl+Shift+D`), select a configuration from `.vscode/launch.json`, and press `F5`.
