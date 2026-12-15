@@ -211,10 +211,10 @@ def download(
         meta = _load_find_latest_json(from_json)
         download_url = download_url or meta.get("download_url")
         item_path_arg = item_path_arg or meta.get("path")
-        repo = repo or meta.get("device")
+        repo = repo or meta.get("repo") or meta.get("device")
         remote_sha1 = meta.get("sha1")
         remote_sha2 = meta.get("sha2")
-        build_folder = meta.get("build_folder")
+        build_folder = meta.get("build_folder") or meta.get("software_folder")
         submitted_at = meta.get("lastModified")
 
     if download_url:

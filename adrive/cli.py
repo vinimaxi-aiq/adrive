@@ -5,11 +5,18 @@
 import argparse
 import json
 import sys
+from pathlib import Path
 
 import requests
 
-from adrive.config import DEFAULT_ANDROID_VERSION, DEFAULT_FASTBOOT_PATTERN
-from adrive.discovery import find_latest_build, list_files
+from adrive.config import (
+    APK_VARIANTS,
+    DEFAULT_ANDROID_VERSION,
+    DEFAULT_APK_PATTERN,
+    DEFAULT_APK_VARIANT,
+    DEFAULT_FASTBOOT_PATTERN,
+)
+from adrive.discovery import find_latest_apk, find_latest_build, list_files
 from adrive.transfer import download, upload
 from adrive.verify import verify_file
 
@@ -137,10 +144,55 @@ def build_parser() -> argparse.ArgumentParser:
         variant=a.variant,
     ))
 
+    # find-latest-apk
+    apk = sub.add_parser(
+        "find-latest-apk",
+        parents=[common],
+        help="Find an APK in the newest software folder under {repo}/{app_path}/android/{variant}",
+    )
+    apk.add_argument(
+        "--app-path",
+        default=None,
+        help="Base subpath inside apps repo (required via --app-path or ARTIFACTORY_APPS_PATH)",
+    )
+    apk.add_argument(
+        "--variant",
+        choices=list(APK_VARIANTS),
+        default=DEFAULT_APK_VARIANT,
+        help=f"APK build variant under android/ (default: {DEFAULT_APK_VARIANT})",
+    )
+    apk.add_argument(
+        "--pattern",
+        default=DEFAULT_APK_PATTERN,
+        help=f"APK filename glob pattern (default: {DEFAULT_APK_PATTERN})",
+    )
+    apk.add_argument("--json", dest="as_json", action="store_true", default=True, help="Output result as JSON (default)")
+    apk.add_argument("--text", dest="as_json", action="store_false", help="Output human-readable text instead of JSON")
+    apk.set_defaults(func=lambda a: find_latest_apk(
+        pattern=a.pattern,
+        variant=a.variant,
+        base_url=a.url,
+        repo=a.repo,
+        app_path=a.app_path,
+        as_json=a.as_json,
+    ))
+
     return p
 
 
+def _load_env_files():
+    try:
+        from dotenv import load_dotenv
+    except ImportError:
+        return
+    repo_env = Path(__file__).resolve().parent.parent / ".env"
+    if repo_env.is_file():
+        load_dotenv(dotenv_path=repo_env, override=False)
+    load_dotenv(override=False)
+
+
 def main(argv=None):
+    _load_env_files()
     parser = build_parser()
     args = parser.parse_args(argv)
     try:

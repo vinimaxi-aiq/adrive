@@ -11,10 +11,13 @@ from typing import Optional
 import requests
 
 from adrive.config import (
+    DEFAULT_APK_PATTERN,
+    DEFAULT_APK_VARIANT,
     DEFAULT_FASTBOOT_PATTERN,
     load_basic_auth,
     require_basic_auth,
     resolve_android_version,
+    resolve_apps_config,
     resolve_config,
     resolve_repo_path,
 )
@@ -284,3 +287,133 @@ def find_latest_build(
         file=sys.stderr,
     )
     sys.exit(5)
+
+
+def find_latest_apk(
+    pattern: str = DEFAULT_APK_PATTERN,
+    variant: str = DEFAULT_APK_VARIANT,
+    base_url: Optional[str] = None,
+    repo: Optional[str] = None,
+    app_path: Optional[str] = None,
+    as_json: bool = True,
+) -> dict:
+    """
+    Find an APK inside the single most recent software folder under {repo}/{app_path}.
+    Looks strictly under {newest_folder}/android/{variant}/ (default: debug).
+    Does NOT fall back to older software folders or other variants; logs and exits 5 if missing.
+    """
+    user, key = require_basic_auth()
+    base_url, repo, resolved_app_path = resolve_apps_config(base_url, repo, app_path)
+    variant_norm = variant.strip().lower()
+
+    url = f"{base_url}/api/storage/{repo}/{resolved_app_path}?list&deep=1&listFolders=0"
+    print(
+        f"[discover-apk] Querying {repo}/{resolved_app_path} (variant='{variant_norm}', pattern='{pattern}')...",
+        file=sys.stderr,
+    )
+    r = requests.get(url, auth=(user, key), timeout=60)
+    r.raise_for_status()
+    data = r.json()
+
+    files = [
+        e for e in data.get("files", [])
+        if str(e.get("folder", "false")).lower() == "false" and e.get("uri")
+    ]
+    if not files:
+        print(f"[discover-apk] No files found under {repo}/{resolved_app_path}.", file=sys.stderr)
+        sys.exit(5)
+
+    folders: dict[str, list[dict]] = {}
+    for entry in files:
+        rel_uri = entry["uri"].lstrip("/")
+        if "/" not in rel_uri:
+            continue
+        software_folder = rel_uri.split("/", 1)[0]
+        folders.setdefault(software_folder, []).append(entry)
+
+    if not folders:
+        print(
+            f"[discover-apk] No software folders found under {repo}/{resolved_app_path}.",
+            file=sys.stderr,
+        )
+        sys.exit(5)
+
+    sorted_folders = sorted(
+        folders.items(),
+        key=lambda kv: max((item.get("lastModified") or "" for item in kv[1]), default=""),
+        reverse=True,
+    )
+    newest_folder, folder_files = sorted_folders[0]
+    newest_submitted = max((item.get("lastModified") or "" for item in folder_files), default="unknown")
+
+    print(
+        f"[discover-apk] Scanned {len(files)} file(s) across {len(folders)} software folder(s); "
+        f"newest folder is '{newest_folder}' (submitted: {newest_submitted}).",
+        file=sys.stderr,
+    )
+
+    expected_prefix = f"{newest_folder}/android/{variant_norm}/".lower()
+    available_variants: set[str] = set()
+    matches: list[dict] = []
+
+    for item in folder_files:
+        rel_uri = item["uri"].lstrip("/")
+        parts = rel_uri.split("/")
+        if len(parts) >= 4 and parts[1].lower() == "android":
+            available_variants.add(parts[2].lower())
+
+        if rel_uri.lower().startswith(expected_prefix) and fnmatch.fnmatch(
+            Path(rel_uri).name.lower(), pattern.lower()
+        ):
+            matches.append(item)
+
+    if not matches:
+        avail_str = ", ".join(sorted(available_variants)) if available_variants else "none"
+        print(
+            f"[discover-apk] ERROR: No '{pattern}' found in '{newest_folder}/android/{variant_norm}/' "
+            f"(submitted: {newest_submitted}). Available android variants in '{newest_folder}': {avail_str}. "
+            "Aborting without fallback.",
+            file=sys.stderr,
+        )
+        sys.exit(5)
+
+    matches.sort(key=lambda item: item.get("lastModified") or "", reverse=True)
+    best = matches[0]
+    rel_uri = best["uri"].lstrip("/")
+    item_path = f"{resolved_app_path}/{rel_uri}"
+    size_bytes = int(best.get("size", 0)) if isinstance(best.get("size"), (int, str)) else 0
+
+    result = {
+        "repo": repo,
+        "app_path": resolved_app_path,
+        "software_folder": newest_folder,
+        "variant": variant_norm,
+        "filename": Path(rel_uri).name,
+        "path": item_path,
+        "download_url": f"{base_url}/{repo}/{item_path}",
+        "size": size_bytes,
+        "size_human": _human_size(size_bytes),
+        "lastModified": best.get("lastModified"),
+        "sha1": best.get("sha1"),
+        "sha2": best.get("sha2"),
+    }
+    print(
+        f"[discover-apk] Selected APK '{result['filename']}' from '{newest_folder}' "
+        f"(submitted: {result['lastModified']}, variant={variant_norm}, size={result['size_human']}).",
+        file=sys.stderr,
+    )
+    if as_json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(f"Repository:       {result['repo']}")
+        print(f"App Path:         {result['app_path']}")
+        print(f"Software Folder:  {result['software_folder']}")
+        print(f"Variant:          {result['variant']}")
+        print(f"File:             {result['filename']}")
+        print(f"Artifactory Path: {result['repo']}/{result['path']}")
+        print(f"Download URL:     {result['download_url']}")
+        print(f"Size:             {result['size_human']} ({result['size']} bytes)")
+        print(f"Submitted:        {result['lastModified']}")
+        print(f"SHA1:             {result['sha1']}")
+        print(f"SHA2:             {result['sha2']}")
+    return result
