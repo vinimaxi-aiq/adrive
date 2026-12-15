@@ -149,7 +149,7 @@ adrive find-latest-apk --repo apps_repo --app-path app_name/develop | adrive dow
 
 #### 3. Download (`download`)
 
-Downloads an artifact with a live progress bar (using 4 parallel range-request threads for files `>= 10 MB`, or single-stream with resume support for smaller files) and prints target metadata, submission timestamp, and verification status.
+Downloads an artifact with a live progress bar (using four validated range requests for files `>= 10 MB`, or a single stream for smaller files). It stages the transfer beside the output and replaces the destination only after transfer and requested checksum verification succeed. An interrupted download leaves the existing destination untouched; rerun the download to start a fresh transfer.
 
 **Options:**
 * `--path PATH`: Subpath under the Android version folder.

@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import threading
+import tempfile
 import time
 from json import JSONDecodeError
 from pathlib import Path
@@ -298,7 +299,8 @@ def download(
     total_size = int(r_head.headers.get("Content-Length", 0))
     content_type = r_head.headers.get("Content-Type")
     content_encoding = r_head.headers.get("Content-Encoding")
-    head_sha1 = r_head.headers.get("X-Checksum-Sha1") or remote_sha1
+    head_sha1 = r_head.headers.get("X-Checksum-Sha1")
+    head_sha256 = r_head.headers.get("X-Checksum-Sha256")
     last_modified_hdr = r_head.headers.get("Last-Modified") or submitted_at
 
     print(
@@ -306,28 +308,42 @@ def download(
         f"submitted/modified={last_modified_hdr or 'unknown'}"
     )
 
-    # Check if local file already matches the remote artifact when --if-newer is enabled
-    if if_newer and os.path.exists(out):
-        expected_sha1 = head_sha1
-        if not expected_sha1:
-            cs = fetch_remote_checksums(base_url, repo, item_path, auth=(user, key), head_headers=r_head.headers)
-            expected_sha1 = cs.get("sha1")
-        if expected_sha1:
-            print(f"[download] Comparing local file SHA-1 against remote ({expected_sha1})...")
-            local_sha1 = compute_file_hash(out, "sha1")
-            if local_sha1.lower() == expected_sha1.lower():
-                print(f"[download] Local file '{out}' is already up to date (sha1={local_sha1}). Skipping download.")
-                return
-            print(f"[download] Newer/different build detected (local sha1={local_sha1}, remote sha1={expected_sha1}).")
+    if from_json and meta.get("size") is not None:
+        expected = int(meta["size"])
+        if expected <= 0 or (total_size and total_size != expected):
+            raise ValueError("Artifact size from discovery and download metadata does not agree")
+        total_size = expected
+    if any(saved and head and saved.lower() != head.lower()
+           for saved, head in ((remote_sha1, head_sha1), (remote_sha2, head_sha256))):
+        raise ValueError("Artifact checksum from discovery and download metadata does not agree")
+    checksums = {"sha256": remote_sha2 or head_sha256, "sha1": remote_sha1 or head_sha1}
+    if (verify or (if_newer and os.path.isfile(out))) and not any(checksums.values()):
+        checksums = fetch_remote_checksums(base_url, repo, item_path, auth=(user, key), head_headers=r_head.headers)
+    if if_newer and os.path.isfile(out) and (not total_size or os.path.getsize(out) == total_size):
+        for algorithm in ("sha256", "sha1", "md5"):
+            if expected_hash := checksums.get(algorithm):
+                if compute_file_hash(out, algorithm).lower() == expected_hash.lower():
+                    print(f"[download] Local file '{out}' matches the remote {algorithm} checksum. Skipping download.")
+                    return
+                break
 
-    resume_pos = 0
-    if not if_newer and os.path.exists(out):
-        resume_pos = os.path.getsize(out)
-        if resume_pos > 0:
-            print(f"[download] Found partial local file ({human(resume_pos)}); attempting resume.")
+    with tempfile.TemporaryDirectory(prefix=".adrive-", dir=out_parent) as stage:
+        staged = Path(stage) / "download.part"
+        _retrieve(url, (user, key), staged, total_size)
+        if verify or any(checksums.values()):
+            print("[download] Verifying downloaded file checksum...")
+            verify_local_checksum(str(staged), checksums)
+        with staged.open("rb+") as handle:
+            os.fsync(handle.fileno())
+        os.replace(staged, out)
+    print(f"[download] Saved to {out}")
+    if extract:
+        perform_extraction(out, content_type, content_encoding)
 
-    # 2. Parallel download if file >= 10 MB and there is no active resume
-    if total_size >= 10 * 1024 * 1024 and resume_pos == 0:
+
+def _retrieve(url, auth, out: Path, total_size: int):
+    """Write only to a private staging file; a full-size sparse file is not proof of transfer."""
+    if total_size >= 10 * 1024 * 1024:
         thread_count = 4
         print(f"[download] Starting parallel download with {thread_count} threads...")
 
@@ -347,16 +363,24 @@ def download(
         def download_segment(tid, s_pos, e_pos):
             try:
                 headers = {"Range": f"bytes={s_pos}-{e_pos}"}
-                r_seg = requests.get(url, auth=(user, key), headers=headers, stream=True, timeout=300)
-                r_seg.raise_for_status()
-                with open(out, "r+b") as f:
-                    f.seek(s_pos)
-                    got = 0
-                    for block in r_seg.iter_content(chunk_size=1024 * 1024):
-                        if block:
+                headers["Accept-Encoding"] = "identity"
+                with requests.get(url, auth=auth, headers=headers, stream=True, timeout=300) as r_seg:
+                    r_seg.raise_for_status()
+                    if (r_seg.status_code != 206 or r_seg.headers.get("Content-Range") !=
+                            f"bytes {s_pos}-{e_pos}/{total_size}"):
+                        raise ValueError("Server returned an unexpected HTTP range")
+                    with open(out, "r+b") as f:
+                        f.seek(s_pos)
+                        got = 0
+                        expected_bytes = e_pos - s_pos + 1
+                        for block in r_seg.raw.stream(1024 * 1024, decode_content=False):
+                            if got + len(block) > expected_bytes:
+                                raise ValueError("Range response exceeded expected byte count")
                             f.write(block)
                             got += len(block)
                             thread_progress[tid] = got
+                        if got != expected_bytes:
+                            raise ValueError("Range response ended before expected byte count")
             except Exception as ex:
                 print(f"\nThread {tid} failed: {ex}", file=sys.stderr)
                 worker_success[tid] = False
@@ -392,67 +416,26 @@ def download(
             print("One or more download threads failed.", file=sys.stderr)
             sys.exit(1)
 
-        print(f"[download] Saved to {out}")
-        if verify:
-            print("[download] Verifying downloaded file checksum...")
-            checksums = fetch_remote_checksums(base_url, repo, item_path, auth=(user, key), head_headers=r_head.headers)
-            if not checksums.get("sha256") and remote_sha2:
-                checksums["sha256"] = remote_sha2
-            if not checksums.get("sha1") and remote_sha1:
-                checksums["sha1"] = remote_sha1
-            verify_local_checksum(out, checksums)
-        if extract:
-            perform_extraction(out, content_type, content_encoding)
         return
 
-    # Fallback: Single-threaded stream download (resumes or small files)
     print("[download] Starting single-stream download...")
-    headers = {}
-    if resume_pos > 0:
-        headers["Range"] = f"bytes={resume_pos}-"
-
-    r = requests.get(url, auth=(user, key), headers=headers, stream=True, timeout=300)
-    if r.status_code == 416:
-        r.close()
-        resume_pos = 0
-        r = requests.get(url, auth=(user, key), stream=True, timeout=300)
-
-    r.raise_for_status()
-
-    mode = "wb"
-    if r.status_code == 206:
-        mode = "ab"
-        cr = r.headers.get("Content-Range", "")
-        total = int(cr.rsplit("/", 1)[1]) if "/" in cr else resume_pos + int(r.headers.get("Content-Length", "0"))
-    else:
-        resume_pos = 0
-        total = int(r.headers.get("Content-Length", "0"))
-
-    content_type = r.headers.get("Content-Type")
-    content_encoding = r.headers.get("Content-Encoding")
-
-    with r:
-        got = resume_pos
+    with requests.get(url, auth=auth, headers={"Accept-Encoding": "identity"}, stream=True, timeout=300) as r:
+        r.raise_for_status()
+        if r.status_code != 200:
+            raise ValueError("Server did not return a full artifact response")
+        total = total_size or int(r.headers.get("Content-Length", 0))
+        got = 0
         start = time.time()
-        with open(out, mode) as f:
+        with open(out, "wb") as f:
             while True:
                 chunk = r.raw.read(CHUNK, decode_content=False)
                 if not chunk:
                     break
-                f.write(chunk)
                 got += len(chunk)
-                progress("Downloading", got, total, start, base_done=resume_pos)
+                if total and got > total:
+                    raise ValueError("Artifact exceeded expected byte count")
+                f.write(chunk)
+                progress("Downloading", got, total, start)
+        if total and got != total:
+            raise ValueError("Artifact ended before expected byte count")
     sys.stdout.write("\n")
-    print(f"[download] Saved to {out}")
-
-    if verify:
-        print("[download] Verifying downloaded file checksum...")
-        checksums = fetch_remote_checksums(base_url, repo, item_path, auth=(user, key), head_headers=r_head.headers)
-        if not checksums.get("sha256") and remote_sha2:
-            checksums["sha256"] = remote_sha2
-        if not checksums.get("sha1") and remote_sha1:
-            checksums["sha1"] = remote_sha1
-        verify_local_checksum(out, checksums)
-
-    if extract:
-        perform_extraction(out, content_type, content_encoding)
