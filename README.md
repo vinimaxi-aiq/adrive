@@ -38,7 +38,7 @@ Run the installer script from the repository root:
 
 This script:
 1. Creates an isolated virtual environment in `.venv/` (avoiding PEP 668 `externally-managed-environment` errors on Debian/Ubuntu) and installs `adrive` with its dependencies (`requests`, `python-dotenv`).
-2. Creates `~/.local/bin` (or `/localrepo/$USER/.local/bin` over SSH).
+2. Creates `~/.local/bin` (or `/localrepo/$USER/.local/bin` over SSH if `/localrepo/$USER` already exists and is writable).
 3. Symlinks `.venv/bin/adrive` to `~/.local/bin/adrive`.
 4. Adds `~/.local/bin` to `PATH` in `~/.bashrc` (and `~/.zshrc` if present).
 5. Verifies `~/.local/bin/adrive --help` succeeds.

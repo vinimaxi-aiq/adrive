@@ -4,6 +4,7 @@
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -180,12 +181,35 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _parse_env_file_fallback(env_path: Path):
+    if not env_path.is_file():
+        return
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].strip()
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+            val = val[1:-1]
+        if key:
+            os.environ.setdefault(key, val)
+
+
 def _load_env_files():
+    repo_env = Path(__file__).resolve().parent.parent / ".env"
+    cwd_env = Path.cwd() / ".env"
     try:
         from dotenv import load_dotenv
     except ImportError:
+        _parse_env_file_fallback(repo_env)
+        _parse_env_file_fallback(cwd_env)
         return
-    repo_env = Path(__file__).resolve().parent.parent / ".env"
     if repo_env.is_file():
         load_dotenv(dotenv_path=repo_env, override=False)
     load_dotenv(override=False)

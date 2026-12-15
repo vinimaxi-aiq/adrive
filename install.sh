@@ -9,7 +9,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VENV_DIR="$SCRIPT_DIR/.venv"
 
 if [ -n "$SSH_CLIENT" ] || [ -n "$SSH_TTY" ]; then
-    directory="/localrepo/$USER/.local/bin"
+    if [ -d "/localrepo/$USER" ] && [ -w "/localrepo/$USER" ]; then
+        directory="/localrepo/$USER/.local/bin"
+    else
+        directory="$HOME/.local/bin"
+    fi
 else
     directory="$HOME/.local/bin"
 fi
@@ -76,12 +80,19 @@ function verify_install() {
     fi
 }
 
+function check_env_file() {
+    if [ ! -f "$SCRIPT_DIR/.env" ] && [ -f "$SCRIPT_DIR/.env.example" ]; then
+        echo "Note: No .env file found. Run 'cp $SCRIPT_DIR/.env.example $SCRIPT_DIR/.env' and fill in your Artifactory settings."
+    fi
+}
+
 function install() {
     setup_venv_and_deps
     create_directory
     create_symlink
     export_shortcut
     verify_install
+    check_env_file
     echo "Done! Run 'source ~/.bashrc' (or open a new terminal), then run 'adrive --help' from anywhere."
 }
 
