@@ -250,8 +250,11 @@ class PipelineTests(Fixture):
             return 0
 
         def execute():
+            nonlocal journal
+            pipeline = self.root / "pipeline_all.json"
+            journal = helios.read_checkpoint(pipeline) or journal
             return helios.run_benchmark_pipeline(
-                args, self.root, variants, results, self.root / "pipeline_all.json",
+                args, self.root, variants, results, pipeline,
                 journal, LOG, Mock(),
             )
 
@@ -463,6 +466,37 @@ class QiraSetupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(call.kwargs["env"]["ANDROID_SERIAL"], "phone:5555")
         self.assertNotIn("FARM_API_KEY", call.kwargs["env"])
         self.assertNotIn("ADB_SERVER_SOCKET", call.kwargs["env"])
+
+    def test_worker_never_logs_untrusted_output(self):
+        config = (Path.cwd(), Path(sys.executable), "test@example.test", "fake-test-password", "1995-11-05")
+        child = subprocess.CompletedProcess("worker", 0, "private account data", "fake-test-password")
+        with patch.object(qira_setup.subprocess, "run", return_value=child) as invoke, \
+                patch("builtins.print") as output:
+            self.assertEqual(qira_setup.run_setup(config, "phone:5555"), "worker_protocol_failed")
+        self.assertEqual(invoke.call_args.kwargs["stderr"], subprocess.DEVNULL)
+        output.assert_not_called()
+
+    async def test_harness_failure_returns_only_fixed_code(self):
+        self.qira.qira_ensure_ready = AsyncMock(side_effect=RuntimeError("private account data"))
+        self.assertEqual(await self.activate(), "harness_readiness_failed")
+        self.qira.qira_ensure_ready.return_value = "FAIL: private account data"
+        self.qira.qira_ensure_ready.side_effect = None
+        self.assertEqual(await self.activate(), "harness_readiness_failed")
+
+    def test_portal_probe_is_read_only_and_requires_response(self):
+        check = Mock(return_value=(False, "missing"))
+        with patch.object(qira_setup.subprocess, "run") as invoke:
+            self.assertEqual(qira_setup.portal_status(check, "phone:5555"), "portal_not_ready")
+            invoke.assert_not_called()
+            check.return_value = (True, "configured")
+            invoke.return_value = subprocess.CompletedProcess("adb", 0, "No result", "")
+            self.assertEqual(qira_setup.portal_status(check, "phone:5555"), "portal_unresponsive")
+            invoke.return_value.stdout = 'Row: 0 {"status": "success"}'
+            self.assertEqual(qira_setup.portal_status(check, "phone:5555"), "ready")
+            self.assertEqual(invoke.call_args.args[0], [
+                "adb", "-s", "phone:5555", "shell", "content", "query",
+                "--uri", "content://com.mobilerun.portal/state",
+            ])
 
 
 class AdapterTests(Fixture):
@@ -687,9 +721,14 @@ class FarmSelectionTests(Fixture):
         for product in ("zeus", "unrecognized"):
             with self.assertRaises(provision.DeviceProvisionError):
                 provision.verify_slot_product(family, product)
-        self.assertEqual(provision.verify_slot_product("marvel", "internal-codename"), "marvel")
+        self.assertEqual(provision.verify_slot_product("roadstr", "roadstr"), "roadstr")
+        with self.assertRaises(provision.DeviceProvisionError):
+            provision.verify_slot_product("marvel", "internal-codename")
         with self.assertRaises(provision.DeviceProvisionError):
             provision.verify_slot_product("vantage", "parker")
+        with self.assertRaises(provision.DeviceProvisionError):
+            provision.canonical_slot({"phone-f-02", "master-0139"},
+                                     targets=provision.resolve_target_devices(["phone-f-02"]))
 
     def test_debug_signature_mismatch_falls_back_to_release(self):
         apk_dir = self.root / "apks"
@@ -774,7 +813,7 @@ class FarmSelectionTests(Fixture):
                 pipeline, journal, logging.getLogger("test"), lambda *_: None,
             )
 
-        self.assertEqual((status, rc), ("completed", 0))
+        self.assertEqual((status, rc), ("completed_release_only", 0))
         self.assertEqual([name for name, _ in calls], [
             "provision_device:debug",
             "provision_device:release",
@@ -845,6 +884,50 @@ class FarmSelectionTests(Fixture):
         self.assertEqual(loaded[0]["farm_ids"], ("phone-c-06",))
         resolved = provision.resolve_target_devices(None, devices=loaded)
         self.assertEqual([d["name"] for d in resolved], ["marvel", "roadstr"])
+
+    def test_invalid_devices_json_does_not_create_ambiguous_slots(self):
+        cfg = self.root / "custom_devices.json"
+        for entries in (
+            [{"name": "roadstr", "farm_ids": "phone-f-02"}],
+            [{"name": "roadstr", "farm_ids": ["phone-f-02"]},
+             {"name": "other", "farm_ids": [" PHONE-F-02 "]}],
+            [{"name": "roadstr", "farm_ids": ["phone-f-02"], "aliases": ["other"]},
+             {"name": "other", "farm_ids": ["phone-f-03"]}],
+        ):
+            with self.subTest(entries=entries):
+                helios.atomic_write_json(cfg, entries)
+                with self.assertRaises(ValueError):
+                    provision.load_devices_config(cfg)
+
+    def test_local_digest_identifies_bytes_and_preserves_legacy_pending_job(self):
+        release = self.root / "release"
+        release.mkdir()
+        metadata = release / "latest_build.json"
+        apk = release / "qira.apk"
+        apk.write_bytes(b"abc")
+        base_meta = {"download_url": "https://repo.test/qira.apk", "size": 3}
+        helios.atomic_write_json(metadata, base_meta)
+        legacy = helios.artifact_identity(self.root, ["release"])
+        helios.atomic_write_json(metadata, dict(base_meta, local_sha256=hashlib.sha256(b"abc").hexdigest()))
+        current = helios.artifact_identity(self.root, ["release"])
+        self.assertNotEqual(legacy, current)
+        journal = {"baseline": {}, "job": {"id": "existing", "key": [legacy, "profile", "https://bench.test"]}}
+        pipeline = self.root / "pipeline_release.json"
+        args = helios.parse_args(["--profile-id", "profile", "--qira-url", "https://bench.test"])
+        with patch.object(benchmark, "validate_environment"), \
+                patch.object(benchmark, "release_managed_lease"), \
+                patch.object(helios, "run_step", return_value=2):
+            def execute(state):
+                return helios.run_benchmark_pipeline(args, self.root, ["release"], {"release": (True, True, apk)},
+                                                     pipeline, state, LOG, Mock())
+            self.assertEqual(execute(journal), ("no_device_available", 1))
+            saved = helios.read_checkpoint(pipeline)
+            self.assertEqual(saved["job"]["id"], "existing")
+            self.assertEqual(saved["job"]["key"][0], current)
+            apk.write_bytes(b"xyz")
+            helios.atomic_write_json(metadata, dict(base_meta, local_sha256=hashlib.sha256(b"xyz").hexdigest()))
+            with self.assertRaisesRegex(RuntimeError, "Pending benchmark inputs changed"):
+                execute(saved)
 
 
 if __name__ == "__main__":

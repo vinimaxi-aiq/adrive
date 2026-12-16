@@ -488,11 +488,16 @@ def read_checkpoint(path: Path) -> dict:
 
 
 def artifact_identity(base_dir: Path, variants: list[str]) -> dict:
-    return {
-        variant: {key: meta.get(key) for key in ("download_url", "sha1", "sha2", "size", "lastModified")}
-        for variant in variants
-        if (meta := read_checkpoint(base_dir / variant / "latest_build.json"))
-    }
+    identity = {}
+    for variant in variants:
+        meta = read_checkpoint(base_dir / variant / "latest_build.json")
+        if not meta:
+            continue
+        fields = {key: meta.get(key) for key in ("download_url", "sha1", "sha2", "size", "lastModified")}
+        if not (fields["sha1"] or fields["sha2"]) and meta.get("local_sha256"):
+            fields["local_sha256"] = meta["local_sha256"]
+        identity[variant] = fields
+    return identity
 
 
 def run_step(cmd: list[str], label: str, logger: logging.Logger, observe=None, *, lock_fds=()) -> int:
@@ -542,7 +547,17 @@ def run_benchmark_pipeline(args, base_dir, variants, results, pipeline, journal,
     elif job.get("complete"):
         return "no_change", 0
     elif job["key"] != key:
-        raise RuntimeError("Pending benchmark inputs changed; reconcile the previous job before replacing it")
+        legacy_identity = {
+            variant: {field: value for field, value in fields.items() if field != "local_sha256"}
+            for variant, fields in identity.items()
+        }
+        if job["key"] != [legacy_identity, profile, endpoint]:
+            raise RuntimeError("Pending benchmark inputs changed; reconcile the previous job before replacing it")
+        # Older pending jobs did not record these hashes. Preserve their run IDs
+        # and pin the current verified inputs from this resume onward.
+        logger.info("Adding verified local APK digests to the existing pending job")
+        job["key"] = key
+        atomic_write_json(pipeline, journal)
 
     directory = base_dir / "runs" / job["id"]
     directory.mkdir(parents=True, exist_ok=True)
@@ -597,7 +612,6 @@ def run_benchmark_pipeline(args, base_dir, variants, results, pipeline, journal,
     try:
         for idx, (variant, checkpoint) in enumerate(remaining):
             failed_devices.clear()
-            signature_mismatch_devices: list[str] = []
             handoff = directory / f"{variant}.provision.json"
             setup_status = directory / f"{variant}.setup.json"
             while True:
@@ -630,20 +644,6 @@ def run_benchmark_pipeline(args, base_dir, variants, results, pipeline, journal,
                     prov_rc = run_step(cmd, f"provision_device:{variant}", logger, observe_setup, lock_fds=lock_fds)
                     if prov_rc:
                         if prov_rc == 2:
-                            has_release_fallback = any(v == "release" for v, _ in remaining[idx + 1:])
-                            if variant == "debug" and signature_mismatch_devices and has_release_fallback:
-                                logger.warning(
-                                    "All available devices rejected 'debug' APK signature "
-                                    "(INSTALL_FAILED_UPDATE_INCOMPATIBLE on %s); falling back to 'release'.",
-                                    ", ".join(signature_mismatch_devices),
-                                )
-                                atomic_write_json(checkpoint, {
-                                    "variant": variant,
-                                    "state": "skipped_signature_mismatch",
-                                    "failed_devices": list(signature_mismatch_devices),
-                                    "timestamp": datetime.now(timezone.utc).isoformat(),
-                                })
-                                break
                             return "no_device_available", 1
                         setup_info = read_checkpoint(setup_status)
                         setup_result = setup_info.get("state")
@@ -653,6 +653,7 @@ def run_benchmark_pipeline(args, base_dir, variants, results, pipeline, journal,
                         if lease_after and lease_after.get("state") != "allocated":
                             return "allocation_unresolved", 1
                         if (setup_info.get("failure_class") == "device"
+                                and lease_after.get("device_id")
                                 and setup_info.get("device_id") == lease_after.get("device_id")):
                             has_release_fallback = any(v == "release" for v, _ in remaining[idx + 1:])
                             if variant == "debug" and setup_result == "apk_signature_mismatch" and has_release_fallback:
@@ -670,8 +671,6 @@ def run_benchmark_pipeline(args, base_dir, variants, results, pipeline, journal,
                                 break
                             if abandon_attempt(variant, lease_after.get("device_id"),
                                                setup_result, setup_status, handoff):
-                                if setup_result == "apk_signature_mismatch" and lease_after.get("device_id"):
-                                    signature_mismatch_devices.append(lease_after["device_id"])
                                 continue
                         return setup_result or "install_failed", 1
 
@@ -715,9 +714,15 @@ def run_benchmark_pipeline(args, base_dir, variants, results, pipeline, journal,
                 return "benchmark_completion_missing", 1
         job["complete"] = True
         job["keep_lease"] = args.keep_lease
+        job["outcome"] = (
+            "completed_release_only"
+            if "debug" in variants
+            and read_checkpoint(directory / "debug.benchmark.json").get("state") == "skipped_signature_mismatch"
+            else "completed"
+        )
         journal["baseline"] = identity
         atomic_write_json(pipeline, journal)
-        return "completed", 0
+        return job["outcome"], 0
     finally:
         unresolved = any(
             entry.get("state") in runner.UNRESOLVED_STATES or entry.get("adapter_connected")

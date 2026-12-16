@@ -38,7 +38,7 @@ DEFAULT_DEVICES = (
 DEFAULT_DEVICES_CONFIG = Path(__file__).resolve().parent / "devices.json"
 
 
-def load_devices_config(config_path: Optional[object] = None) -> tuple[dict, ...]:
+def load_devices_config(config_path: str | Path | None = None) -> tuple[dict, ...]:
     explicit = config_path or os.getenv("DEVICES_CONFIG_FILE")
     path = Path(str(explicit)).expanduser() if explicit else DEFAULT_DEVICES_CONFIG
     if not path.is_file():
@@ -49,25 +49,37 @@ def load_devices_config(config_path: Optional[object] = None) -> tuple[dict, ...
     if not isinstance(raw, list) or not raw:
         raise ValueError(f"Devices config {path} must be a non-empty JSON array")
     loaded = []
+    used_aliases, used_slots = set(), set()
+
+    def normalized(value):
+        if not isinstance(value, str) or not value.strip() or "," in value:
+            raise ValueError(f"Device identifiers in {path} must be nonempty strings without commas")
+        return value.strip().lower()
+
+    def identifiers(values, field):
+        if not isinstance(values, list) or not values:
+            raise ValueError(f"Devices config {path}: '{field}' must be a non-empty array")
+        items = tuple(normalized(value) for value in values)
+        if len(set(items)) != len(items):
+            raise ValueError(f"Devices config {path}: duplicate identifiers in '{field}'")
+        return items
+
     for idx, entry in enumerate(raw):
         if not isinstance(entry, dict):
             raise ValueError(f"Devices config {path} entry #{idx} must be a JSON object")
-        name = str(entry.get("name") or "").strip().lower()
-        if not name:
-            raise ValueError(f"Devices config {path} entry #{idx} is missing 'name'")
-        aliases = tuple(
-            str(a).strip().lower() for a in (entry.get("aliases") or [name]) if str(a).strip()
-        ) or (name,)
-        farm_ids = tuple(
-            str(fid).strip() for fid in (entry.get("farm_ids") or []) if str(fid).strip()
-        )
-        if not farm_ids:
-            raise ValueError(f"Devices config {path} entry '{name}' must define at least one farm_id")
+        name = normalized(entry.get("name"))
+        aliases = identifiers(entry.get("aliases", [name]), "aliases")
+        farm_ids = identifiers(entry.get("farm_ids"), "farm_ids")
+        selectors = {name, *aliases}
+        if selectors & used_aliases or set(farm_ids) & used_slots:
+            raise ValueError(f"Devices config {path}: conflicting family, alias, or Farm slot for '{name}'")
+        used_aliases.update(selectors)
+        used_slots.update(farm_ids)
         loaded.append({"name": name, "aliases": aliases, "farm_ids": farm_ids})
+    if used_aliases & used_slots:
+        raise ValueError(f"Devices config {path}: Farm IDs and family selectors overlap")
     return tuple(loaded)
 
-
-DEVICES = load_devices_config()
 
 DEFAULT_ANDROID_BASE_DIR = "~/artifacts/android"
 DEFAULT_HELIOS_BASE_DIR = "~/artifacts/helios"
@@ -272,8 +284,10 @@ def setup_logger(log_file: Path) -> logging.Logger:
 
 def resolve_target_devices(
     selected: Optional[list[str]],
-    devices: tuple[dict, ...] = DEVICES,
+    devices: tuple[dict, ...] | None = None,
 ) -> list[dict]:
+    if devices is None:
+        devices = load_devices_config()
     if not selected:
         return list(devices)
 
@@ -288,7 +302,7 @@ def resolve_target_devices(
     for tok in tokens:
         found = None
         for dev in devices:
-            if tok in dev["aliases"]:
+            if tok == dev["name"] or tok in dev["aliases"]:
                 found = dev
                 break
             if any(tok == fid.lower() for fid in dev.get("farm_ids", ())):
@@ -350,17 +364,24 @@ def summarize_farm_devices(devices_payload: object) -> str:
     return "; ".join(parts)
 
 
-def canonical_slot(ids, targets=DEVICES):
-    matches = [(slot, dev["name"]) for dev in targets for slot in dev["farm_ids"] if slot in ids]
+def canonical_slot(ids, devices=None, *, targets=None):
+    if devices is None:
+        devices = load_devices_config()
+    ids = {value.strip().lower() for value in ids}
+    matches = [(slot, dev["name"]) for dev in devices for slot in dev["farm_ids"] if slot in ids]
     matches = list(dict.fromkeys(matches))
     if len(matches) != 1:
         raise DeviceProvisionError("Farm entry does not resolve to exactly one registered slot")
-    return matches[0]
+    slot, family = matches[0]
+    if targets is not None and not any(slot in dev["farm_ids"] for dev in targets):
+        raise DeviceProvisionError("Farm entry does not resolve to a requested slot")
+    return slot, family
 
 
-def verify_slot_product(family, product, devices: tuple[dict, ...] = DEVICES):
-    observed = next((dev["name"] for dev in devices if product in dev["aliases"]), None)
-    if observed == family or (not observed and product and family in {"roadstr", "vantage", "marvel"}):
+def verify_slot_product(family, product, devices: tuple[dict, ...] | None = None):
+    if devices is None:
+        devices = load_devices_config()
+    if any(dev["name"] == family and product in dev["aliases"] for dev in devices):
         return family
     raise DeviceProvisionError("ADB product does not match the registered Farm slot")
 
@@ -733,8 +754,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         logger.error("'adb' binary not found in PATH.")
         return 1
 
-    devices_catalog = load_devices_config(args.devices_file)
-    target_devices = resolve_target_devices(args.device, devices=devices_catalog)
+    try:
+        devices_catalog = load_devices_config(args.devices_file)
+        target_devices = resolve_target_devices(args.device, devices=devices_catalog)
+    except (OSError, ValueError) as exc:
+        logger.error("Invalid device configuration: %s", exc)
+        return 1
     android_base_dir = Path(args.android_base_dir).expanduser().resolve()
     helios_base_dir = Path(args.helios_base_dir).expanduser().resolve()
 
@@ -819,7 +844,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 matches = [entry for entry in entries if isinstance(entry, dict) and ids & _entry_ids(entry)]
                 if len(matches) == 1:
                     ids.update(_entry_ids(matches[0]))
-            slot_id, device_name = canonical_slot(ids, target_devices)
+            slot_id, device_name = canonical_slot(ids, devices_catalog, targets=target_devices)
             logger.info("Reusing pre-allocated device_id=%s.", device_id)
         else:
             dev_resp = session.get(f"{farm_url}/api/devices", timeout=30)
@@ -834,7 +859,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     return 2
 
                 farm_dev, device_name = match
-                slot_id, device_name = canonical_slot(_entry_ids(farm_dev), target_devices)
+                slot_id, device_name = canonical_slot(_entry_ids(farm_dev), devices_catalog, targets=target_devices)
                 device_id = farm_dev.get("adb_id") or farm_dev.get("slot_id") or farm_dev.get("id")
                 if not isinstance(device_id, str) or not device_id.strip():
                     raise ValueError("Selected Farm device has no usable identifier")
@@ -983,7 +1008,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             report_setup("checking_qira_session", device_id)
             login_state = qira_setup.run_setup(setup_config, connect_target)
             classification = (
-                "device" if login_state in {"portal_not_ready", "account_mismatch"}
+                "device" if login_state in {"portal_not_ready", "portal_unresponsive", "account_mismatch"}
                 else "configuration" if login_state in {"setup_config_missing", "setup_config_invalid",
                                                         "login_credentials_required", "harness_unavailable",
                                                         "credentials_transport_blocked"}

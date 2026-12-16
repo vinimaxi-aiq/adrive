@@ -25,6 +25,8 @@ STATES = READY | {
     "setup_config_missing", "setup_config_invalid", "harness_unavailable", "portal_not_ready",
     "login_credentials_required", "login_challenge", "login_ui_unrecognized", "login_timeout",
     "login_failed", "identity_unverified", "account_mismatch", "credentials_transport_blocked",
+    "portal_unresponsive", "portal_check_failed", "driver_bind_failed",
+    "harness_readiness_failed", "identity_check_failed", "worker_protocol_failed",
 }
 CHALLENGE = re.compile(
     r"verification code|one.time (?:password|code)|two.factor|two.step verification|"
@@ -85,20 +87,33 @@ def run_setup(config, target: str) -> str:
                 input=json.dumps({"repo": str(repo), "target": target, "email": email,
                                   "password": password, "dob": dob}),
                 cwd=workdir, env=env, text=True, encoding="utf-8", errors="replace",
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=150,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=150,
             )
         except subprocess.TimeoutExpired:
             return "login_timeout"
         except OSError:
             return "harness_unavailable"
     value = result.stdout.strip()
-    if value not in {"ready", "already_ready"} and result.stderr.strip():
-        diag = result.stderr.strip().splitlines()[-1][:240]
-        for secret in (email, password):
-            if secret:
-                diag = diag.replace(secret, "[redacted]")
-        print(f"Qira setup detail: {diag}", flush=True)
-    return value if result.returncode == 0 and value in STATES else "login_failed"
+    return value if result.returncode == 0 and value in STATES else "worker_protocol_failed"
+
+
+def portal_status(check, target: str) -> str:
+    """Check configuration and the Portal provider without changing device settings."""
+    try:
+        if not check(target)[0]:
+            return "portal_not_ready"
+        result = subprocess.run(
+            ["adb", "-s", target, "shell", "content", "query",
+             "--uri", "content://com.mobilerun.portal/state"],
+            capture_output=True, text=True, timeout=10,
+        )
+    except subprocess.TimeoutExpired:
+        return "portal_unresponsive"
+    except Exception:
+        return "portal_check_failed"
+    if result.returncode or not re.search(r'"status"\s*:\s*"success"', result.stdout):
+        return "portal_unresponsive"
+    return "ready"
 
 
 class LoginChallenge(RuntimeError):
@@ -133,7 +148,10 @@ async def verify_account(ui, email: str) -> str:
 async def ensure_session(ui, qira, portal_check, target, email, password, dob) -> str:
     if not portal_check(target)[0]:
         return "portal_not_ready"
-    await ui.bind_device_serial(target)
+    try:
+        await ui.bind_device_serial(target)
+    except Exception:
+        return "driver_bind_failed"
     raw_ui = qira.device_ui
     type_text = qira.device_type
     challenged = False
@@ -178,7 +196,10 @@ async def ensure_session(ui, qira, portal_check, target, email, password, dob) -
             return "identity_unverified"
         status = result.split(maxsplit=1)[0].split(":", 1)[0] if result.strip() else ""
         if status in {"READY", "ALREADY_READY"}:
-            identity = await verify_account(ui, email)
+            try:
+                identity = await verify_account(ui, email)
+            except Exception:
+                return "identity_check_failed"
             return status.lower() if identity == "ready" else identity
         # Some harness paths wrap a NEEDS_INPUT result in a FAIL message.
         if "NEEDS_CREDENTIALS" in result:
@@ -187,12 +208,13 @@ async def ensure_session(ui, qira, portal_check, target, email, password, dob) -
             return "login_ui_unrecognized"
         if "timed out" in result.lower():
             return "login_timeout"
-        detail = result.strip().replace("\n", " ")[:200]
-        raise RuntimeError(f"qira_ensure_ready returned: {detail or '<empty>'}")
+        return "harness_readiness_failed"
     except LoginChallenge:
         return "login_challenge"
     except LoginIdentityUnverified:
         return "identity_unverified"
+    except Exception:
+        return "harness_readiness_failed"
     finally:
         qira.device_ui = raw_ui
         qira.device_type = type_text
@@ -235,22 +257,15 @@ def worker():
             return "harness_unavailable"
         if qira_library.QIRA_PACKAGE != PACKAGE:
             return "setup_config_invalid"
-        def prepare_portal(serial: str) -> tuple[bool, str]:
-            ok, detail = device_portal.check(serial)
-            if ok:
-                return ok, detail
-            return device_portal.ensure(serial)
+        portal = portal_status(device_portal.check, target)
+        if portal not in READY:
+            return "credentials_transport_blocked" if transport_blocked else portal
 
         try:
-            outcome = asyncio.run(ensure_session(motorun_library, qira_library, prepare_portal,
+            outcome = asyncio.run(ensure_session(motorun_library, qira_library, lambda _: (True, ""),
                                                  target, email, password, date.fromisoformat(data["dob"])))
-        except Exception as exc:
-            msg = f"{type(exc).__name__}: {exc}".replace("\n", " ")[:240]
-            for secret in secrets:
-                if secret:
-                    msg = msg.replace(secret, "[redacted]")
-            sys.__stderr__.write(msg + "\n")
-            outcome = "login_failed"
+        except Exception:
+            outcome = "worker_protocol_failed"
     return "credentials_transport_blocked" if transport_blocked else outcome
 
 
@@ -260,4 +275,4 @@ if __name__ == "__main__":
     try:
         print(worker())
     except Exception:
-        print("login_failed")
+        print("worker_protocol_failed")
