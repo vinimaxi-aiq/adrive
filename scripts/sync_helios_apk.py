@@ -556,7 +556,7 @@ def run_benchmark_pipeline(args, base_dir, variants, results, pipeline, journal,
             saved, variant, directory / f"{variant}.provision.json"
         ):
             raise RuntimeError(f"Completed checkpoint does not match the provisioning receipt for {variant}")
-        if saved.get("state") != "completed" or saved.get("adapter_connected"):
+        if saved.get("state") not in {"completed", "skipped_signature_mismatch"} or saved.get("adapter_connected"):
             remaining.append((variant, checkpoint))
     for variant, _ in remaining:
         path = results[variant][2]
@@ -588,7 +588,9 @@ def run_benchmark_pipeline(args, base_dir, variants, results, pipeline, journal,
         return True
 
     try:
-        for variant, checkpoint in remaining:
+        for idx, (variant, checkpoint) in enumerate(remaining):
+            failed_devices.clear()
+            signature_mismatch_devices: list[str] = []
             handoff = directory / f"{variant}.provision.json"
             setup_status = directory / f"{variant}.setup.json"
             while True:
@@ -621,6 +623,20 @@ def run_benchmark_pipeline(args, base_dir, variants, results, pipeline, journal,
                     prov_rc = run_step(cmd, f"provision_device:{variant}", logger, observe_setup, lock_fds=lock_fds)
                     if prov_rc:
                         if prov_rc == 2:
+                            has_release_fallback = any(v == "release" for v, _ in remaining[idx + 1:])
+                            if variant == "debug" and signature_mismatch_devices and has_release_fallback:
+                                logger.warning(
+                                    "All available devices rejected 'debug' APK signature "
+                                    "(INSTALL_FAILED_UPDATE_INCOMPATIBLE on %s); falling back to 'release'.",
+                                    ", ".join(signature_mismatch_devices),
+                                )
+                                atomic_write_json(checkpoint, {
+                                    "variant": variant,
+                                    "state": "skipped_signature_mismatch",
+                                    "failed_devices": list(signature_mismatch_devices),
+                                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                                })
+                                break
                             return "no_device_available", 1
                         setup_info = read_checkpoint(setup_status)
                         setup_result = setup_info.get("state")
@@ -633,6 +649,8 @@ def run_benchmark_pipeline(args, base_dir, variants, results, pipeline, journal,
                                 and setup_info.get("device_id") == lease_after.get("device_id")
                                 and abandon_attempt(variant, lease_after.get("device_id"),
                                                     setup_result, setup_status, handoff)):
+                            if setup_result == "apk_signature_mismatch" and lease_after.get("device_id"):
+                                signature_mismatch_devices.append(lease_after["device_id"])
                             continue
                         return setup_result or "install_failed", 1
 

@@ -12,6 +12,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -687,6 +688,133 @@ class FarmSelectionTests(Fixture):
         self.assertEqual(provision.verify_slot_product("marvel", "internal-codename"), "marvel")
         with self.assertRaises(provision.DeviceProvisionError):
             provision.verify_slot_product("vantage", "parker")
+
+    def test_debug_signature_mismatch_falls_back_to_release(self):
+        apk_dir = self.root / "apks"
+        apk_dir.mkdir(parents=True, exist_ok=True)
+        debug_apk = apk_dir / "debug.apk"
+        release_apk = apk_dir / "release.apk"
+        debug_apk.write_bytes(b"debug")
+        release_apk.write_bytes(b"release")
+        (self.root / "debug").mkdir(exist_ok=True)
+        (self.root / "release").mkdir(exist_ok=True)
+        (self.root / "debug" / "latest_build.json").write_text(json.dumps({"sha256": "d1"}), encoding="utf-8")
+        (self.root / "release" / "latest_build.json").write_text(json.dumps({"sha256": "r1"}), encoding="utf-8")
+
+        args = helios.parse_args([
+            "--profile-id", "prof-1",
+            "--qira-url", "https://bench.test",
+            "--farm-url", "https://farm.test",
+        ])
+        args.lock_fds = ()
+        pipeline = self.root / "pipeline_all.json"
+        journal = {"baseline": None}
+        results = {
+            "debug": ("downloaded", 0, debug_apk),
+            "release": ("downloaded", 0, release_apk),
+        }
+        calls = []
+
+        def fake_step(cmd, name, logger, on_line=None, lock_fds=()):
+            calls.append(name)
+            if name == "provision_device:debug":
+                setup_file = Path(cmd[cmd.index("--setup-status-file") + 1])
+                lease_file = Path(cmd[cmd.index("--lease-file") + 1])
+                if not lease_file.exists():
+                    lease_file.write_text(json.dumps({
+                        "state": "allocated", "device_id": "N8PR120129", "lease_until": 9999999999,
+                    }), encoding="utf-8")
+                    setup_file.write_text(json.dumps({
+                        "state": "apk_signature_mismatch",
+                        "device_id": "N8PR120129",
+                        "failure_class": "device",
+                    }), encoding="utf-8")
+                    return 1
+                return 2
+            if name == "provision_device:release":
+                handoff = Path(cmd[cmd.index("--state-file") + 1])
+                lease_file = Path(cmd[cmd.index("--lease-file") + 1])
+                lease_file.write_text(json.dumps({
+                    "state": "allocated", "device_id": "N8PR120129", "lease_until": 9999999999,
+                }), encoding="utf-8")
+                handoff.write_text(json.dumps({
+                    "device_id": "N8PR120129", "helios_variant": "release",
+                    "installed": True, "qira_setup_state": "ready",
+                }), encoding="utf-8")
+                return 0
+            if name == "run_qira_benchmark:release":
+                checkpoint = Path(cmd[cmd.index("--checkpoint") + 1])
+                checkpoint.write_text(json.dumps({
+                    "state": "completed", "run_id": "run-rel-1",
+                    "device_id": "N8PR120129", "variant": "release",
+                    "adapter_connected": False,
+                }), encoding="utf-8")
+                return 0
+            raise AssertionError(f"Unexpected step: {name}")
+
+        with patch.object(helios, "run_step", side_effect=fake_step), \
+                patch.object(benchmark, "validate_environment"), \
+                patch.object(benchmark, "release_managed_lease"), \
+                patch.object(benchmark, "lease_valid", return_value=True):
+            status, rc = helios.run_benchmark_pipeline(
+                args, self.root, ["debug", "release"], results,
+                pipeline, journal, logging.getLogger("test"), lambda *_: None,
+            )
+
+        self.assertEqual((status, rc), ("completed", 0))
+        self.assertEqual(calls, [
+            "provision_device:debug",
+            "provision_device:debug",
+            "provision_device:release",
+            "run_qira_benchmark:release",
+        ])
+        run_dir = self.root / "runs" / journal["job"]["id"]
+        debug_ckpt = json.loads((run_dir / "debug.benchmark.json").read_text(encoding="utf-8"))
+        self.assertEqual(debug_ckpt["state"], "skipped_signature_mismatch")
+        self.assertEqual(debug_ckpt["failed_devices"], ["N8PR120129"])
+
+    def test_provision_reports_apk_signature_mismatch(self):
+        apk = self.root / "debug.apk"
+        apk.write_bytes(b"apk")
+        setup_status = self.root / "setup.json"
+
+        def resp(payload):
+            r = Mock(status_code=200)
+            r.json.return_value = payload
+            return r
+
+        with patch.dict(os.environ, {"FARM_URL": "https://farm.test", "FARM_API_KEY": "fake"}), \
+                patch.object(provision, "load_env_files"), \
+                patch.object(provision.shutil, "which", return_value="adb"), \
+                patch.object(provision.requests, "Session") as factory, \
+                patch.object(provision, "inspect_apk", return_value={"package": "com.lenovo.qira"}), \
+                patch.object(provision, "run_adb") as adb:
+            session = factory.return_value
+            session.post.side_effect = [
+                resp({}),
+                resp({"device": {"adb_id": "master-0129"}}),
+                resp({"endpoint": {"connect_target": "test:5555"}}),
+                resp({}),
+            ]
+            session.get.return_value = resp({"devices": [{"adb_id": "master-0129", "product": "parker"}]})
+            session.delete.return_value = resp({})
+            adb.side_effect = [
+                subprocess.CompletedProcess("adb", 0, "connected\n", ""),
+                subprocess.CompletedProcess("adb", 0, "", ""),
+                subprocess.CompletedProcess("adb", 0, "parker\n", ""),
+                subprocess.CompletedProcess("adb", 1, "", "Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE: signatures do not match]"),
+                subprocess.CompletedProcess("adb", 0, "", ""),
+            ]
+            rc = provision.main([
+                "--device", "makalu",
+                "--apk-path", str(apk),
+                "--setup-status-file", str(setup_status),
+                "--log-file", str(self.root / "provision.log"),
+            ])
+        self.assertEqual(rc, 1)
+        status = json.loads(setup_status.read_text(encoding="utf-8"))
+        self.assertEqual(status["state"], "apk_signature_mismatch")
+        self.assertEqual(status["failure_class"], "device")
 
 
 if __name__ == "__main__":

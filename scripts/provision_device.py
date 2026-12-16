@@ -664,6 +664,10 @@ def perform_fastboot_flash(
 class DeviceProvisionError(RuntimeError):
     """A failure confirmed against the selected handset."""
 
+    def __init__(self, message: str, state: str = "device_provision_failed") -> None:
+        super().__init__(message)
+        self.state = state
+
 
 def main(argv: Optional[list[str]] = None) -> int:
     load_env_files()
@@ -886,8 +890,14 @@ def main(argv: Optional[list[str]] = None) -> int:
                 logger.info("[dry-run] Would run: adb -s %s install -r -d %s", connect_target, apk_path)
             else:
                 install = run_adb(["install", "-r", "-d", str(apk_path)], logger, target=connect_target, timeout=180, check=False)
-                if re.search(r"\bINSTALL_FAILED_(?:INSUFFICIENT_STORAGE|UPDATE_INCOMPATIBLE|OLDER_SDK|NO_MATCHING_ABIS)\b",
-                             install.stdout + install.stderr):
+                install_output = install.stdout + install.stderr
+                if re.search(r"\bINSTALL_FAILED_UPDATE_INCOMPATIBLE\b", install_output):
+                    raise DeviceProvisionError(
+                        "APK installation rejected due to signature mismatch (INSTALL_FAILED_UPDATE_INCOMPATIBLE)",
+                        state="apk_signature_mismatch",
+                    )
+                if re.search(r"\bINSTALL_FAILED_(?:INSUFFICIENT_STORAGE|OLDER_SDK|NO_MATCHING_ABIS)\b",
+                             install_output):
                     raise DeviceProvisionError("APK installation rejected by this handset")
                 if install.returncode or "Success" not in install.stdout.splitlines():
                     raise RuntimeError("ADB did not confirm APK installation")
@@ -973,7 +983,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             logger.info("Provisioning steps complete for device_id=%s; closing ADB gateway", device_id)
     except Exception as exc:
         if isinstance(exc, DeviceProvisionError):
-            report_setup("device_provision_failed", allocated_device_id, "device")
+            report_setup(exc.state, allocated_device_id, "device")
         elif isinstance(exc, requests.HTTPError) and exc.response is not None and exc.response.status_code in {401, 403}:
             report_setup("farm_access_denied", allocated_device_id, "configuration")
         elif isinstance(exc, (requests.RequestException, TimeoutError)):
