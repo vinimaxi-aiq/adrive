@@ -657,6 +657,7 @@ class FarmSelectionTests(Fixture):
             {"adb_id": "phone-a-11", "online": True},
             {"adb_id": "master-0126", "online": True},
             {"adb_id": "master-0129", "online": True},
+            {"adb_id": "phone-f-02", "online": True},
             {"slot_id": "master-0139", "adb_id": "N0ZR1K0139", "state": "online",
              "allocated": False, "occupied": False, "can_open": True, "lease_owner": "-"},
         ]}
@@ -671,6 +672,7 @@ class FarmSelectionTests(Fixture):
             picked.append((name, entry.get("slot_id") or entry["adb_id"]))
             excluded.add(entry.get("slot_id") or entry["adb_id"])
         self.assertEqual(picked, [
+            ("roadstr", "phone-f-02"),
             ("wukong", "master-0139"),
             ("makalu", "master-0129"),
             ("makalu", "master-0126"),
@@ -716,29 +718,37 @@ class FarmSelectionTests(Fixture):
         calls = []
 
         def fake_step(cmd, name, logger, on_line=None, lock_fds=()):
-            calls.append(name)
+            calls.append((name, list(cmd)))
             if name == "provision_device:debug":
                 setup_file = Path(cmd[cmd.index("--setup-status-file") + 1])
                 lease_file = Path(cmd[cmd.index("--lease-file") + 1])
-                if not lease_file.exists():
-                    lease_file.write_text(json.dumps({
-                        "state": "allocated", "device_id": "N8PR120129", "lease_until": 9999999999,
-                    }), encoding="utf-8")
+                lease_file.write_text(json.dumps({
+                    "state": "allocated", "device_id": "phone-f-02", "lease_until": 9999999999,
+                }), encoding="utf-8")
+                setup_file.write_text(json.dumps({
+                    "state": "apk_signature_mismatch",
+                    "device_id": "phone-f-02",
+                    "failure_class": "device",
+                }), encoding="utf-8")
+                return 1
+            if name == "provision_device:release":
+                handoff = Path(cmd[cmd.index("--state-file") + 1])
+                setup_file = Path(cmd[cmd.index("--setup-status-file") + 1])
+                lease_file = Path(cmd[cmd.index("--lease-file") + 1])
+                # First release attempt reuses phone-f-02; simulate it failing there too,
+                # so the pipeline releases phone-f-02 and switches to master-0139.
+                if "--device-id" in cmd and cmd[cmd.index("--device-id") + 1] == "phone-f-02":
                     setup_file.write_text(json.dumps({
-                        "state": "apk_signature_mismatch",
-                        "device_id": "N8PR120129",
+                        "state": "device_provision_failed",
+                        "device_id": "phone-f-02",
                         "failure_class": "device",
                     }), encoding="utf-8")
                     return 1
-                return 2
-            if name == "provision_device:release":
-                handoff = Path(cmd[cmd.index("--state-file") + 1])
-                lease_file = Path(cmd[cmd.index("--lease-file") + 1])
                 lease_file.write_text(json.dumps({
-                    "state": "allocated", "device_id": "N8PR120129", "lease_until": 9999999999,
+                    "state": "allocated", "device_id": "master-0139", "lease_until": 9999999999,
                 }), encoding="utf-8")
                 handoff.write_text(json.dumps({
-                    "device_id": "N8PR120129", "helios_variant": "release",
+                    "device_id": "master-0139", "helios_variant": "release",
                     "installed": True, "qira_setup_state": "ready",
                 }), encoding="utf-8")
                 return 0
@@ -746,15 +756,18 @@ class FarmSelectionTests(Fixture):
                 checkpoint = Path(cmd[cmd.index("--checkpoint") + 1])
                 checkpoint.write_text(json.dumps({
                     "state": "completed", "run_id": "run-rel-1",
-                    "device_id": "N8PR120129", "variant": "release",
+                    "device_id": "master-0139", "variant": "release",
                     "adapter_connected": False,
                 }), encoding="utf-8")
                 return 0
             raise AssertionError(f"Unexpected step: {name}")
 
+        def fake_release(lease_file, *_, **__):
+            Path(lease_file).unlink(missing_ok=True)
+
         with patch.object(helios, "run_step", side_effect=fake_step), \
                 patch.object(benchmark, "validate_environment"), \
-                patch.object(benchmark, "release_managed_lease"), \
+                patch.object(benchmark, "release_managed_lease", side_effect=fake_release), \
                 patch.object(benchmark, "lease_valid", return_value=True):
             status, rc = helios.run_benchmark_pipeline(
                 args, self.root, ["debug", "release"], results,
@@ -762,16 +775,21 @@ class FarmSelectionTests(Fixture):
             )
 
         self.assertEqual((status, rc), ("completed", 0))
-        self.assertEqual(calls, [
+        self.assertEqual([name for name, _ in calls], [
             "provision_device:debug",
-            "provision_device:debug",
+            "provision_device:release",
             "provision_device:release",
             "run_qira_benchmark:release",
         ])
+        # Second call (first release attempt) must reuse phone-f-02 directly without switching devices yet.
+        self.assertIn("phone-f-02", calls[1][1])
+        # Third call (after release also failed on phone-f-02) must exclude phone-f-02.
+        self.assertIn("phone-f-02", calls[2][1])
+        self.assertIn("--exclude-device-id", calls[2][1])
         run_dir = self.root / "runs" / journal["job"]["id"]
         debug_ckpt = json.loads((run_dir / "debug.benchmark.json").read_text(encoding="utf-8"))
         self.assertEqual(debug_ckpt["state"], "skipped_signature_mismatch")
-        self.assertEqual(debug_ckpt["failed_devices"], ["N8PR120129"])
+        self.assertEqual(debug_ckpt["failed_devices"], ["phone-f-02"])
 
     def test_provision_reports_apk_signature_mismatch(self):
         apk = self.root / "debug.apk"

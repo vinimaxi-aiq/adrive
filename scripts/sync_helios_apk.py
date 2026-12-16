@@ -646,12 +646,26 @@ def run_benchmark_pipeline(args, base_dir, variants, results, pipeline, journal,
                         if lease_after and lease_after.get("state") != "allocated":
                             return "allocation_unresolved", 1
                         if (setup_info.get("failure_class") == "device"
-                                and setup_info.get("device_id") == lease_after.get("device_id")
-                                and abandon_attempt(variant, lease_after.get("device_id"),
-                                                    setup_result, setup_status, handoff)):
-                            if setup_result == "apk_signature_mismatch" and lease_after.get("device_id"):
-                                signature_mismatch_devices.append(lease_after["device_id"])
-                            continue
+                                and setup_info.get("device_id") == lease_after.get("device_id")):
+                            has_release_fallback = any(v == "release" for v, _ in remaining[idx + 1:])
+                            if variant == "debug" and setup_result == "apk_signature_mismatch" and has_release_fallback:
+                                logger.warning(
+                                    "Device %s rejected 'debug' APK signature (INSTALL_FAILED_UPDATE_INCOMPATIBLE); "
+                                    "keeping lease and falling back to 'release' on the same device.",
+                                    lease_after["device_id"],
+                                )
+                                atomic_write_json(checkpoint, {
+                                    "variant": variant,
+                                    "state": "skipped_signature_mismatch",
+                                    "failed_devices": [lease_after["device_id"]],
+                                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                                })
+                                break
+                            if abandon_attempt(variant, lease_after.get("device_id"),
+                                               setup_result, setup_status, handoff):
+                                if setup_result == "apk_signature_mismatch" and lease_after.get("device_id"):
+                                    signature_mismatch_devices.append(lease_after["device_id"])
+                                continue
                         return setup_result or "install_failed", 1
 
                     receipt = read_checkpoint(handoff)

@@ -29,6 +29,7 @@ else:
     import qira_setup
 
 DEVICES = (
+    {"name": "roadstr", "aliases": ("roadstr",), "farm_ids": ("phone-f-02",)},
     {"name": "wukong", "aliases": ("wukong", "zeus"), "farm_ids": ("master-0139",)},
     {"name": "makalu", "aliases": ("makalu", "parker"), "farm_ids": ("master-0129", "master-0126", "master-0111")},
     {"name": "vantage", "aliases": ("vantage",), "farm_ids": ("phone-a-11", "phone-c-04")},
@@ -318,7 +319,7 @@ def canonical_slot(ids, targets=DEVICES):
 
 def verify_slot_product(family, product):
     observed = next((dev["name"] for dev in DEVICES if product in dev["aliases"]), None)
-    if observed == family or (not observed and product and family in {"vantage", "marvel"}):
+    if observed == family or (not observed and product and family in {"roadstr", "vantage", "marvel"}):
         return family
     raise DeviceProvisionError("ADB product does not match the registered Farm slot")
 
