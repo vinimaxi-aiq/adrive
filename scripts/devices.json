@@ -1,0 +1,27 @@
+[
+  {
+    "name": "roadstr",
+    "aliases": ["roadstr"],
+    "farm_ids": ["phone-f-02"]
+  },
+  {
+    "name": "wukong",
+    "aliases": ["wukong", "zeus"],
+    "farm_ids": ["master-0139"]
+  },
+  {
+    "name": "makalu",
+    "aliases": ["makalu", "parker"],
+    "farm_ids": ["master-0129", "master-0126", "master-0111"]
+  },
+  {
+    "name": "vantage",
+    "aliases": ["vantage"],
+    "farm_ids": ["phone-a-11", "phone-c-04"]
+  },
+  {
+    "name": "marvel",
+    "aliases": ["marvel"],
+    "farm_ids": ["phone-c-06"]
+  }
+]

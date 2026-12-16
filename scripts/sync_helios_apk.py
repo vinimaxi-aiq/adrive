@@ -162,6 +162,11 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         default=False,
         help="Forward --insecure to provision_device.py and run_qira_benchmark.py",
     )
+    parser.add_argument(
+        "--devices-file",
+        default=None,
+        help="Path to JSON device priority config (forwarded to provision_device.py)",
+    )
 
     # Qira-Benchmarks feature flags (enabled by default; opt out with --no-benchmark)
     bench_group = parser.add_mutually_exclusive_group()
@@ -421,6 +426,8 @@ def build_provision_cmd(
     if args.device:
         for dev in args.device:
             cmd.extend(["--device", dev])
+    if getattr(args, "devices_file", None):
+        cmd.extend(["--devices-file", args.devices_file])
     if args.farm_url:
         cmd.extend(["--farm-url", args.farm_url])
     if args.insecure:

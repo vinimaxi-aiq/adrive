@@ -834,6 +834,18 @@ class FarmSelectionTests(Fixture):
         self.assertEqual(status["state"], "apk_signature_mismatch")
         self.assertEqual(status["failure_class"], "device")
 
+    def test_custom_devices_json_overrides_priority_order(self):
+        cfg = self.root / "custom_devices.json"
+        cfg.write_text(json.dumps([
+            {"name": "marvel", "aliases": ["marvel"], "farm_ids": ["phone-c-06"]},
+            {"name": "roadstr", "aliases": ["roadstr"], "farm_ids": ["phone-f-02"]},
+        ]), encoding="utf-8")
+        loaded = provision.load_devices_config(cfg)
+        self.assertEqual([d["name"] for d in loaded], ["marvel", "roadstr"])
+        self.assertEqual(loaded[0]["farm_ids"], ("phone-c-06",))
+        resolved = provision.resolve_target_devices(None, devices=loaded)
+        self.assertEqual([d["name"] for d in resolved], ["marvel", "roadstr"])
+
 
 if __name__ == "__main__":
     unittest.main()

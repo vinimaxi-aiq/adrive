@@ -28,13 +28,46 @@ if __package__:
 else:
     import qira_setup
 
-DEVICES = (
+DEFAULT_DEVICES = (
     {"name": "roadstr", "aliases": ("roadstr",), "farm_ids": ("phone-f-02",)},
     {"name": "wukong", "aliases": ("wukong", "zeus"), "farm_ids": ("master-0139",)},
     {"name": "makalu", "aliases": ("makalu", "parker"), "farm_ids": ("master-0129", "master-0126", "master-0111")},
     {"name": "vantage", "aliases": ("vantage",), "farm_ids": ("phone-a-11", "phone-c-04")},
     {"name": "marvel", "aliases": ("marvel",), "farm_ids": ("phone-c-06",)},
 )
+DEFAULT_DEVICES_CONFIG = Path(__file__).resolve().parent / "devices.json"
+
+
+def load_devices_config(config_path: Optional[object] = None) -> tuple[dict, ...]:
+    explicit = config_path or os.getenv("DEVICES_CONFIG_FILE")
+    path = Path(str(explicit)).expanduser() if explicit else DEFAULT_DEVICES_CONFIG
+    if not path.is_file():
+        if explicit:
+            raise FileNotFoundError(f"Devices config file not found: {path}")
+        return DEFAULT_DEVICES
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, list) or not raw:
+        raise ValueError(f"Devices config {path} must be a non-empty JSON array")
+    loaded = []
+    for idx, entry in enumerate(raw):
+        if not isinstance(entry, dict):
+            raise ValueError(f"Devices config {path} entry #{idx} must be a JSON object")
+        name = str(entry.get("name") or "").strip().lower()
+        if not name:
+            raise ValueError(f"Devices config {path} entry #{idx} is missing 'name'")
+        aliases = tuple(
+            str(a).strip().lower() for a in (entry.get("aliases") or [name]) if str(a).strip()
+        ) or (name,)
+        farm_ids = tuple(
+            str(fid).strip() for fid in (entry.get("farm_ids") or []) if str(fid).strip()
+        )
+        if not farm_ids:
+            raise ValueError(f"Devices config {path} entry '{name}' must define at least one farm_id")
+        loaded.append({"name": name, "aliases": aliases, "farm_ids": farm_ids})
+    return tuple(loaded)
+
+
+DEVICES = load_devices_config()
 
 DEFAULT_ANDROID_BASE_DIR = "~/artifacts/android"
 DEFAULT_HELIOS_BASE_DIR = "~/artifacts/helios"
@@ -111,7 +144,12 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--device",
         action="append",
         default=None,
-        help="Preferred device(s) or farm IDs: wukong/zeus, makalu/parker, vantage, marvel (repeatable or comma-separated)",
+        help="Preferred device(s) or farm IDs (repeatable or comma-separated; defaults to scripts/devices.json order)",
+    )
+    parser.add_argument(
+        "--devices-file",
+        default=None,
+        help="Path to JSON device priority config (overrides DEVICES_CONFIG_FILE and scripts/devices.json)",
     )
     parser.add_argument(
         "--exclude-device-id",
@@ -232,9 +270,12 @@ def setup_logger(log_file: Path) -> logging.Logger:
     return logger
 
 
-def resolve_target_devices(selected: Optional[list[str]]) -> list[dict]:
+def resolve_target_devices(
+    selected: Optional[list[str]],
+    devices: tuple[dict, ...] = DEVICES,
+) -> list[dict]:
     if not selected:
-        return list(DEVICES)
+        return list(devices)
 
     tokens: list[str] = []
     for item in selected:
@@ -246,7 +287,7 @@ def resolve_target_devices(selected: Optional[list[str]]) -> list[dict]:
     matched: list[dict] = []
     for tok in tokens:
         found = None
-        for dev in DEVICES:
+        for dev in devices:
             if tok in dev["aliases"]:
                 found = dev
                 break
@@ -254,7 +295,7 @@ def resolve_target_devices(selected: Optional[list[str]]) -> list[dict]:
                 found = {"name": dev["name"], "aliases": dev["aliases"], "farm_ids": (tok,)}
                 break
         if found is None:
-            valid = ", ".join(f"{d['name']} ({'/'.join(d['aliases'])})" for d in DEVICES)
+            valid = ", ".join(f"{d['name']} ({'/'.join(d['aliases'])})" for d in devices)
             raise ValueError(f"Unknown device '{tok}'. Valid devices: {valid}")
         if found not in matched:
             matched.append(found)
@@ -317,8 +358,8 @@ def canonical_slot(ids, targets=DEVICES):
     return matches[0]
 
 
-def verify_slot_product(family, product):
-    observed = next((dev["name"] for dev in DEVICES if product in dev["aliases"]), None)
+def verify_slot_product(family, product, devices: tuple[dict, ...] = DEVICES):
+    observed = next((dev["name"] for dev in devices if product in dev["aliases"]), None)
     if observed == family or (not observed and product and family in {"roadstr", "vantage", "marvel"}):
         return family
     raise DeviceProvisionError("ADB product does not match the registered Farm slot")
@@ -692,7 +733,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         logger.error("'adb' binary not found in PATH.")
         return 1
 
-    target_devices = resolve_target_devices(args.device)
+    devices_catalog = load_devices_config(args.devices_file)
+    target_devices = resolve_target_devices(args.device, devices=devices_catalog)
     android_base_dir = Path(args.android_base_dir).expanduser().resolve()
     helios_base_dir = Path(args.helios_base_dir).expanduser().resolve()
 
@@ -769,7 +811,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             ids = {device_id.lower()}
             if lease.get("slot_id"):
                 ids.add(lease["slot_id"])
-            elif not any(ids.intersection(dev["farm_ids"]) for dev in DEVICES):
+            elif not any(ids.intersection(dev["farm_ids"]) for dev in devices_catalog):
                 response = session.get(f"{farm_url}/api/devices", timeout=30)
                 response.raise_for_status()
                 payload = response.json()
@@ -849,7 +891,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         run_adb(["wait-for-device"], logger, target=connect_target, timeout=60, check=True)
         product = run_adb(["shell", "getprop", "ro.product.device"], logger, target=connect_target,
                           timeout=20).stdout.strip().lower()
-        verify_slot_product(device_name, product)
+        verify_slot_product(device_name, product, devices=devices_catalog)
 
         # 6. Optional Android 17 build check + fastboot flash
         if args.check_build:
