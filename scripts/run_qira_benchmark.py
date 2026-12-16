@@ -289,7 +289,11 @@ def allocate_farm_device(
                 for entry in items:
                     if not isinstance(entry, dict):
                         continue
-                    if entry.get("allocated") or entry.get("leased") or entry.get("lease_owner") or entry.get("owner"):
+                    if entry.get("allocated") or entry.get("leased") or entry.get("occupied"):
+                        continue
+                    if "allocated" not in entry and (entry.get("lease_owner") or entry.get("owner")):
+                        continue
+                    if entry.get("can_open") is False:
                         continue
                     state = str(entry.get("state") or entry.get("status") or "").strip().lower()
                     if state in {"offline", "disconnected", "busy", "allocated", "leased", "reserved"}:
@@ -307,7 +311,11 @@ def allocate_farm_device(
             for entry in items:
                 if not isinstance(entry, dict):
                     continue
-                if entry.get("allocated") or entry.get("leased") or entry.get("lease_owner") or entry.get("owner"):
+                if entry.get("allocated") or entry.get("leased") or entry.get("occupied"):
+                    continue
+                if "allocated" not in entry and (entry.get("lease_owner") or entry.get("owner")):
+                    continue
+                if entry.get("can_open") is False:
                     continue
                 state = str(entry.get("state") or entry.get("status") or "").strip().lower()
                 if state in {"offline", "disconnected", "busy", "allocated", "leased", "reserved"}:

@@ -656,7 +656,8 @@ class FarmSelectionTests(Fixture):
             {"adb_id": "phone-a-11", "online": True},
             {"adb_id": "master-0126", "online": True},
             {"adb_id": "master-0129", "online": True},
-            {"adb_id": "master-0139", "online": True},
+            {"slot_id": "master-0139", "adb_id": "N0ZR1K0139", "state": "online",
+             "allocated": False, "occupied": False, "can_open": True, "lease_owner": "-"},
         ]}
         targets = provision.resolve_target_devices(None)
         picked = []
@@ -666,8 +667,8 @@ class FarmSelectionTests(Fixture):
             if not match:
                 break
             entry, name = match
-            picked.append((name, entry["adb_id"]))
-            excluded.add(entry["adb_id"])
+            picked.append((name, entry.get("slot_id") or entry["adb_id"]))
+            excluded.add(entry.get("slot_id") or entry["adb_id"])
         self.assertEqual(picked, [
             ("wukong", "master-0139"),
             ("makalu", "master-0129"),

@@ -261,9 +261,13 @@ def resolve_target_devices(selected: Optional[list[str]]) -> list[dict]:
 
 
 def is_device_free(device_entry: dict) -> bool:
-    if device_entry.get("allocated") or device_entry.get("leased"):
+    if device_entry.get("allocated") or device_entry.get("leased") or device_entry.get("occupied"):
         return False
-    if device_entry.get("lease_owner") or device_entry.get("owner") or device_entry.get("lease_until"):
+    if "allocated" not in device_entry and (
+        device_entry.get("lease_owner") or device_entry.get("owner") or device_entry.get("lease_until")
+    ):
+        return False
+    if device_entry.get("can_open") is False:
         return False
     state = str(device_entry.get("state") or device_entry.get("status") or "").strip().lower()
     if state in {"offline", "disconnected", "busy", "allocated", "leased", "reserved", "unavailable"}:
