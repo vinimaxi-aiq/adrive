@@ -85,13 +85,19 @@ def run_setup(config, target: str) -> str:
                 input=json.dumps({"repo": str(repo), "target": target, "email": email,
                                   "password": password, "dob": dob}),
                 cwd=workdir, env=env, text=True, encoding="utf-8", errors="replace",
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=150,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=150,
             )
         except subprocess.TimeoutExpired:
             return "login_timeout"
         except OSError:
             return "harness_unavailable"
     value = result.stdout.strip()
+    if value not in {"ready", "already_ready"} and result.stderr.strip():
+        diag = result.stderr.strip().splitlines()[-1][:240]
+        for secret in (email, password):
+            if secret:
+                diag = diag.replace(secret, "[redacted]")
+        print(f"Qira setup detail: {diag}", flush=True)
     return value if result.returncode == 0 and value in STATES else "login_failed"
 
 
@@ -181,7 +187,8 @@ async def ensure_session(ui, qira, portal_check, target, email, password, dob) -
             return "login_ui_unrecognized"
         if "timed out" in result.lower():
             return "login_timeout"
-        return "login_failed"
+        detail = result.strip().replace("\n", " ")[:200]
+        raise RuntimeError(f"qira_ensure_ready returned: {detail or '<empty>'}")
     except LoginChallenge:
         return "login_challenge"
     except LoginIdentityUnverified:
@@ -237,7 +244,12 @@ def worker():
         try:
             outcome = asyncio.run(ensure_session(motorun_library, qira_library, prepare_portal,
                                                  target, email, password, date.fromisoformat(data["dob"])))
-        except Exception:
+        except Exception as exc:
+            msg = f"{type(exc).__name__}: {exc}".replace("\n", " ")[:240]
+            for secret in secrets:
+                if secret:
+                    msg = msg.replace(secret, "[redacted]")
+            sys.__stderr__.write(msg + "\n")
             outcome = "login_failed"
     return "credentials_transport_blocked" if transport_blocked else outcome
 
