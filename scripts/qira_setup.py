@@ -26,6 +26,8 @@ STATES = READY | {
     "login_credentials_required", "login_challenge", "login_ui_unrecognized", "login_timeout",
     "login_failed", "identity_unverified", "account_mismatch", "credentials_transport_blocked",
     "portal_unresponsive", "portal_check_failed", "driver_bind_failed",
+    "harness_driver_failed", "qira_launch_failed", "onboarding_failed",
+    "onboarding_gate_stuck", "qira_pill_stuck", "focus_zone_unreachable",
     "harness_readiness_failed", "identity_check_failed", "worker_protocol_failed",
 }
 CHALLENGE = re.compile(
@@ -208,6 +210,16 @@ async def ensure_session(ui, qira, portal_check, target, email, password, dob) -
             return "login_ui_unrecognized"
         if "timed out" in result.lower():
             return "login_timeout"
+        for marker, code in (
+            ("could not get device driver", "harness_driver_failed"),
+            ("never reached the foreground", "qira_launch_failed"),
+            ("qira_onboarding did not reach", "onboarding_failed"),
+            ("OOBE / DOB gate is still visible", "onboarding_gate_stuck"),
+            ("GlassPillBarActivity still focused", "qira_pill_stuck"),
+            ("could not reach a usable Focus Zone", "focus_zone_unreachable"),
+        ):
+            if marker in result:
+                return code
         return "harness_readiness_failed"
     except LoginChallenge:
         return "login_challenge"

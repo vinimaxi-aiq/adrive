@@ -482,6 +482,10 @@ class QiraSetupTests(unittest.IsolatedAsyncioTestCase):
         self.qira.qira_ensure_ready.return_value = "FAIL: private account data"
         self.qira.qira_ensure_ready.side_effect = None
         self.assertEqual(await self.activate(), "harness_readiness_failed")
+        self.qira.qira_ensure_ready.return_value = (
+            "FAIL: could not reach a usable Focus Zone / chat surface. private account data"
+        )
+        self.assertEqual(await self.activate(), "focus_zone_unreachable")
 
     def test_portal_probe_is_read_only_and_requires_response(self):
         check = Mock(return_value=(False, "missing"))
