@@ -276,9 +276,32 @@ def is_device_free(device_entry: dict) -> bool:
 def _entry_ids(entry: dict) -> set[str]:
     return {
         str(entry.get(k)).strip().lower()
-        for k in ("adb_id", "slot_id", "id")
+        for k in ("adb_id", "slot_id", "resource_id", "id")
         if entry.get(k)
     }
+
+
+def summarize_farm_devices(devices_payload: object) -> str:
+    items = (
+        devices_payload.get("devices") or devices_payload.get("items") or []
+        if isinstance(devices_payload, dict)
+        else devices_payload
+        if isinstance(devices_payload, list)
+        else []
+    )
+    if not items:
+        return "inventory empty (0 devices)"
+    parts = []
+    for entry in items:
+        if not isinstance(entry, dict):
+            continue
+        parts.append(
+            f"slot={entry.get('slot_id') or '-'} adb_id={entry.get('adb_id') or '-'} "
+            f"resource_id={entry.get('resource_id') or '-'} codename={entry.get('codename') or '-'} "
+            f"state={entry.get('state') or entry.get('status') or '-'} "
+            f"allocated={bool(entry.get('allocated'))} free={is_device_free(entry)}"
+        )
+    return "; ".join(parts)
 
 
 def canonical_slot(ids, targets=DEVICES):
@@ -755,6 +778,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 match = match_farm_device(devices_payload, target_devices, excluded_ids=excluded_ids)
                 if not match:
                     logger.error("No free matching device found on ADB Farm for %s.", [d["name"] for d in target_devices])
+                    logger.info("ADB Farm /api/devices inventory: %s", summarize_farm_devices(devices_payload))
                     report_setup("no_device_available", classification="unavailable")
                     return 2
 
