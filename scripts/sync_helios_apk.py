@@ -206,13 +206,13 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         dest="auto_approve_consent",
         action="store_true",
         default=True,
-        help="Automatically approve Qira pairing & capability prompts via Farm /exec (default)",
+        help="Run without operator input; stop if verified consent is unavailable (default)",
     )
     consent_group.add_argument(
         "--no-auto-approve-consent",
         dest="auto_approve_consent",
         action="store_false",
-        help="Wait for manual Farm-viewer approval instead of using Farm /exec",
+        help="Wait for manual Farm-viewer approval in a supervised session",
     )
     return parser.parse_args(argv)
 
@@ -541,10 +541,21 @@ def run_benchmark_pipeline(args, base_dir, variants, results, pipeline, journal,
     directory.mkdir(parents=True, exist_ok=True)
     lease_file = directory / "lease.json"
     lock_fds = getattr(args, "lock_fds", ())
+
+    def verified_completion(record, variant, handoff):
+        expected = read_checkpoint(handoff)
+        return (record.get("state") == "completed" and bool(record.get("run_id"))
+                and bool(expected.get("device_id")) and record.get("device_id") == expected["device_id"]
+                and record.get("variant") == expected.get("helios_variant") == variant)
+
     remaining = []
     for variant in variants:
         checkpoint = directory / f"{variant}.benchmark.json"
         saved = read_checkpoint(checkpoint)
+        if saved.get("state") == "completed" and not verified_completion(
+            saved, variant, directory / f"{variant}.provision.json"
+        ):
+            raise RuntimeError(f"Completed checkpoint does not match the provisioning receipt for {variant}")
         if saved.get("state") != "completed" or saved.get("adapter_connected"):
             remaining.append((variant, checkpoint))
     for variant, _ in remaining:
@@ -560,6 +571,21 @@ def run_benchmark_pipeline(args, base_dir, variants, results, pipeline, journal,
         "credentials_transport_blocked",
     })
     failed_devices: list[str] = []
+
+    def abandon_attempt(variant, device, reason, *records):
+        if not device or device in failed_devices:
+            return False
+        lease = read_checkpoint(lease_file)
+        if lease.get("state") != "allocated" or lease.get("device_id") != device:
+            return False
+        atomic_write_json(directory / f"{variant}.attempt-{uuid.uuid4().hex}.json", {
+            "variant": variant, "device_id": device, "reason": reason,
+            "records": {path.name: read_checkpoint(path) for path in records},
+        })
+        runner.release_managed_lease(lease_file, args.farm_url, args.insecure, logger)
+        failed_devices.append(device)
+        logger.warning("Device %s failed (%s); trying the next priority slot for %s", device, reason, variant)
+        return True
 
     try:
         for variant, checkpoint in remaining:
@@ -602,20 +628,13 @@ def run_benchmark_pipeline(args, base_dir, variants, results, pipeline, journal,
                             return setup_result, 1
                         lease_after = read_checkpoint(lease_file)
                         if lease_after and lease_after.get("state") != "allocated":
-                            return "install_failed", 1
-                        bad_device = (lease_after or {}).get("device_id") or setup_info.get("device_id") or device
-                        if lease_after.get("state") == "allocated":
-                            runner.release_managed_lease(lease_file, args.farm_url, args.insecure, logger)
-                        if bad_device and bad_device not in failed_devices:
-                            failed_devices.append(bad_device)
-                            logger.warning(
-                                "Provisioning failed on device %s (%s); switching to next priority device.",
-                                bad_device,
-                                setup_result or "install_failed",
-                            )
+                            return "allocation_unresolved", 1
+                        if (setup_info.get("failure_class") == "device"
+                                and setup_info.get("device_id") == lease_after.get("device_id")
+                                and abandon_attempt(variant, lease_after.get("device_id"),
+                                                    setup_result, setup_status, handoff)):
                             continue
-                        return (setup_result if setup_result in qira_setup.STATES - qira_setup.READY
-                                else "install_failed"), 1
+                        return setup_result or "install_failed", 1
 
                     receipt = read_checkpoint(handoff)
                     device = read_checkpoint(lease_file).get("device_id")
@@ -634,25 +653,27 @@ def run_benchmark_pipeline(args, base_dir, variants, results, pipeline, journal,
                     elif "Benchmark started (run_id=" in line:
                         report("benchmark_running", variant)
 
-                if run_step(cmd, f"run_qira_benchmark:{variant}", logger, observe, lock_fds=lock_fds):
-                    bench_record = read_checkpoint(checkpoint)
-                    st = bench_record.get("state")
-                    if st in runner.UNRESOLVED_STATES or bench_record.get("adapter_connected"):
-                        return (st if st in runner.UNRESOLVED_STATES else "benchmark_failed"), 1
-                    if device and device not in failed_devices:
-                        runner.release_managed_lease(lease_file, args.farm_url, args.insecure, logger)
-                        failed_devices.append(device)
+                bench_rc = run_step(cmd, f"run_qira_benchmark:{variant}", logger, observe, lock_fds=lock_fds)
+                bench_record = read_checkpoint(checkpoint)
+                st = bench_record.get("state")
+                if st == "completed":
+                    if not verified_completion(bench_record, variant, handoff) or bench_record.get("device_id") != device:
+                        return "completion_identity_mismatch", 1
+                    if bench_record.get("adapter_connected"):
+                        return "benchmark_cleanup_pending", 1
+                    break
+                if st in runner.UNRESOLVED_STATES or bench_record.get("adapter_connected"):
+                    return (st if st in runner.UNRESOLVED_STATES else "benchmark_cleanup_pending"), 1
+                if bench_rc:
+                    if (st != "completed" and bench_record.get("failure_class") == "device"
+                            and bench_record.get("device_id") == device
+                            and abandon_attempt(variant, device, bench_record.get("failure_reason"),
+                                                checkpoint, handoff, setup_status)):
                         checkpoint.unlink(missing_ok=True)
                         handoff.unlink(missing_ok=True)
-                        logger.warning(
-                            "Benchmark failed on device %s (%s); switching to next priority device.",
-                            device,
-                            st or "benchmark_failed",
-                        )
                         continue
-                    return (st if st in runner.OPERATOR_STATES | runner.SETUP_FAILURE_STATES
-                            else "benchmark_failed"), 1
-                break
+                    return bench_record.get("failure_reason") or "benchmark_failed", 1
+                return "benchmark_completion_missing", 1
         job["complete"] = True
         job["keep_lease"] = args.keep_lease
         journal["baseline"] = identity
@@ -664,7 +685,8 @@ def run_benchmark_pipeline(args, base_dir, variants, results, pipeline, journal,
             for variant in variants
             for entry in [read_checkpoint(directory / f"{variant}.benchmark.json")]
         )
-        if unresolved:
+        lease = read_checkpoint(lease_file)
+        if unresolved or (lease and lease.get("state") != "allocated"):
             logger.warning("Retaining lease until the remote run is reconciled")
         elif not (job.get("complete") and args.keep_lease):
             original = sys.exc_info()[1]

@@ -18,11 +18,9 @@ import requests
 import urllib3
 
 if __package__:
-    from . import farm_ui
     from .provision_device import atomic_write_json
     from .qira_setup import READY as QIRA_READY
 else:
-    import farm_ui
     from provision_device import atomic_write_json
     from qira_setup import READY as QIRA_READY
 
@@ -193,13 +191,13 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         dest="auto_approve_consent",
         action="store_true",
         default=True,
-        help="Automatically approve Qira pairing & capability prompts via Farm /exec (default)",
+        help="Run without operator input; stop if verified consent is unavailable (default)",
     )
     consent_group.add_argument(
         "--no-auto-approve-consent",
         dest="auto_approve_consent",
         action="store_false",
-        help="Wait for manual Farm-viewer approval instead of using Farm /exec",
+        help="Wait for manual Farm-viewer approval in a supervised session",
     )
     parser.add_argument("--checkpoint", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
@@ -431,13 +429,16 @@ def poll_json(call, label, deadline, logger):
 
 
 class AdapterSetupError(RuntimeError):
-    def __init__(self, state):
+    def __init__(self, state, failure_class="unknown"):
         self.state = state
+        self.failure_class = failure_class
         super().__init__(state)
 
 
 def validate_farm_runtime(runtime, device_id):
     reported_device = runtime.get("farm_device_id")
+    if device_id is not None and reported_device == device_id and runtime.get("connection") == "offline":
+        raise AdapterSetupError("device_offline", "device")
     if device_id is not None and reported_device and reported_device != device_id:
         raise AdapterSetupError("adapter_device_mismatch")
     if (runtime.get("bridge") == "error" or runtime.get("relay") == "error"
@@ -447,53 +448,6 @@ def validate_farm_runtime(runtime, device_id):
         raise AdapterSetupError("adapter_device_mismatch")
 
 
-class FarmConsentApprover:
-    def __init__(self, farm_url: str, farm_api_key: str, device_id: str, insecure: bool, logger: logging.Logger):
-        self.farm_url = farm_url
-        self.farm_api_key = farm_api_key
-        self.device_id = device_id
-        self.insecure = insecure
-        self.logger = logger
-        self._session: Optional[requests.Session] = None
-        self.disabled = False
-
-    def _get_session(self) -> requests.Session:
-        if self._session is None:
-            self._session = farm_ui.farm_login(self.farm_url, self.farm_api_key, self.insecure)
-        return self._session
-
-    def approve_pairing(self, pin: Optional[str]) -> bool:
-        if self.disabled:
-            return False
-        try:
-            return farm_ui.approve_pairing_prompt(self._get_session(), self.farm_url, self.device_id, pin, self.logger)
-        except farm_ui.FarmExecForbidden as exc:
-            self.logger.warning("%s; falling back to manual Farm viewer approval.", exc)
-            self.disabled = True
-            return False
-        except Exception as exc:
-            self.logger.warning("Auto-approve pairing attempt did not complete: %s", exc)
-            return False
-
-    def approve_capability(self) -> bool:
-        if self.disabled:
-            return False
-        try:
-            return farm_ui.approve_capability_prompt(self._get_session(), self.farm_url, self.device_id, self.logger)
-        except farm_ui.FarmExecForbidden as exc:
-            self.logger.warning("%s; falling back to manual Farm viewer approval.", exc)
-            self.disabled = True
-            return False
-        except Exception as exc:
-            self.logger.warning("Auto-approve capability attempt did not complete: %s", exc)
-            return False
-
-    def close(self) -> None:
-        if self._session is not None:
-            self._session.close()
-            self._session = None
-
-
 def ensure_paired_and_ready(
     session: requests.Session,
     qira_url: str,
@@ -501,7 +455,7 @@ def ensure_paired_and_ready(
     notify=lambda state: None,
     deadline=float("inf"),
     device_id=None,
-    consent_approver: Optional[FarmConsentApprover] = None,
+    unattended=False,
 ) -> dict:
     runtime_call = lambda timeout: session.get(f"{qira_url}/api/adapter/runtime", timeout=timeout)
     relay_deadline = min(deadline, time.monotonic() + 45)
@@ -532,15 +486,13 @@ def ensure_paired_and_ready(
         raise_for_status_logged(start_resp, "adapter/pair/start", logger)
         pair_info = start_resp.json()
         req_id = pair_info.get("request_id")
-        pin = str(pair_info.get("pin") or "").strip() or None
         start_state = pair_info.get("state") or pair_info.get("status")
         if start_state == "error" or not req_id:
             raise AdapterSetupError("pairing_failed")
 
-        notify("waiting_on_pairing")
-        logger.info("Open Farm viewer for %s and approve the Qira Adapter pairing prompt.", device_id)
-        if consent_approver is not None:
-            consent_approver.approve_pairing(pin)
+        if not unattended:
+            notify("waiting_on_pairing")
+            logger.info("Open Farm viewer for %s and approve the Qira Adapter pairing prompt.", device_id)
         pair_deadline = min(deadline, time.monotonic() + 180)
         approved = False
         last_logged_status = None
@@ -568,6 +520,8 @@ def ensure_paired_and_ready(
                 raise AdapterSetupError("pairing_timeout")
             if status in {"failed", "error", "reset"}:
                 raise AdapterSetupError("pairing_failed")
+            if unattended:
+                raise AdapterSetupError("pairing_requires_supported_approval", "blocked")
             time.sleep(3)
         if not approved:
             raise AdapterSetupError("pairing_timeout")
@@ -592,7 +546,6 @@ def ensure_paired_and_ready(
     ready_deadline = min(deadline, time.monotonic() + 150)
     last_readiness = None
     prompted = False
-    cap_auto_attempted = False
     while time.monotonic() < ready_deadline:
         try:
             runtime = poll_json(runtime_call, "adapter/runtime", ready_deadline, logger)
@@ -618,13 +571,11 @@ def ensure_paired_and_ready(
             raise AdapterSetupError("capability_consent_failed")
         if not prompted and (readiness in {"capabilities_pending", "permissions_pending"}
                              or runtime.get("permissions_ready") is False):
+            if unattended:
+                raise AdapterSetupError("capabilities_require_supported_approval", "blocked")
             notify("waiting_on_capability_consent")
             logger.info("Open Farm viewer for %s and approve the Qira capability access prompt.", device_id)
             prompted = True
-        if consent_approver is not None and not cap_auto_attempted and (
-            readiness in {"capabilities_pending", "permissions_pending"} or runtime.get("permissions_ready") is False
-        ):
-            cap_auto_attempted = consent_approver.approve_capability()
         time.sleep(5)
 
     raise AdapterSetupError("capability_consent_timeout")
@@ -721,6 +672,9 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     if record.get("adapter_connected") and record.get("state") not in UNRESOLVED_STATES:
         try:
+            if (record.get("device_id") != device_id or record.get("variant") != variant
+                    or record.get("endpoint") != qira_url):
+                raise ValueError("Adapter cleanup checkpoint does not match this invocation")
             response = session.post(f"{qira_url}/api/adapter/disconnect", json={}, timeout=15)
             raise_for_status_logged(response, "adapter/disconnect", logger)
             save(record["state"], adapter_connected=False)
@@ -755,20 +709,11 @@ def main(argv: Optional[list[str]] = None) -> int:
                 raise RuntimeError("Not enough time remains on the Farm lease")
             if any(not value or value == "unknown" for value in (action_core_version, device_name, android_build)):
                 raise ValueError("Verified ActionCore version, device and Android build are required")
-            approver = (
-                FarmConsentApprover(farm_url, farm_api_key, device_id, farm_insecure, logger)
-                if args.auto_approve_consent and farm_url and farm_api_key
-                else None
+            run_id, connected_adapter = start_run(
+                session, qira_url, device_id, variant, profile_id, args.repeats, action_core_version,
+                device_name, android_build, qira_app_version, prov_state.get("qira_package"),
+                logger, save, get_current, lease_deadline, unattended=args.auto_approve_consent,
             )
-            try:
-                run_id, connected_adapter = start_run(
-                    session, qira_url, device_id, variant, profile_id, args.repeats, action_core_version,
-                    device_name, android_build, qira_app_version, prov_state.get("qira_package"),
-                    logger, save, get_current, lease_deadline, consent_approver=approver,
-                )
-            finally:
-                if approver is not None:
-                    approver.close()
 
         deadline = max(time.monotonic() + 1, min(time.monotonic() + args.timeout_sec, lease_deadline))
         while time.monotonic() < deadline:
@@ -786,18 +731,31 @@ def main(argv: Optional[list[str]] = None) -> int:
                 benchmark_succeeded = True
                 break
             if state in {"cancelled", "failed"}:
-                save(state)
+                # The public run status does not establish that the handset
+                # caused the failure. Do not retry on a different phone blindly.
+                save(state, failure_class="unknown", failure_reason=f"benchmark_{state}")
                 return 1
             time.sleep(min(args.poll_interval, max(0, deadline - time.monotonic())))
         if not benchmark_succeeded:
             raise TimeoutError("Benchmark polling reached its run or lease deadline")
     except (Exception, KeyboardInterrupt) as exc:
         if isinstance(exc, AdapterSetupError):
-            save(exc.state)
+            save(exc.state, failure_class=exc.failure_class, failure_reason=exc.state)
+        else:
+            response = exc.response if isinstance(exc, requests.HTTPError) else None
+            code = response.status_code if response is not None else None
+            classification = (
+                "configuration" if code in {400, 401, 403, 404, 422} or isinstance(exc, ValueError)
+                else "shared" if isinstance(exc, (requests.RequestException, TimeoutError))
+                else "unknown"
+            )
+            reason = f"adapter_http_{code}" if code else "benchmark_failed"
+            save(record.get("state") or "failed", failure_class=classification, failure_reason=reason)
         logger.error("Qira-Benchmarks stopped: %s", exc or type(exc).__name__)
         if run_id and record.get("state") == "running":
-            cancel_and_confirm(session, qira_url, run_id, save, logger)
-        return 1
+            benchmark_succeeded = cancel_and_confirm(session, qira_url, run_id, save, logger) == "completed"
+        if not benchmark_succeeded:
+            return 1
     finally:
         cleanup_failed = False
         unresolved = record.get("state") in UNRESOLVED_STATES
@@ -825,28 +783,46 @@ def main(argv: Optional[list[str]] = None) -> int:
 
 def cancel_and_confirm(session, qira_url, run_id, save, logger):
     endpoint = f"{qira_url}/api/adapter/run/{quote(str(run_id), safe='')}"
+
+    def terminal(status):
+        state = status.get("state")
+        if state in {"completed", "failed", "cancelled"}:
+            save(state, result_url=status.get("result_url"), result_batch_id=status.get("result_batch_id"),
+                 failure_class=None if state == "completed" else "unknown",
+                 failure_reason=None if state == "completed" else f"benchmark_{state}")
+            return state
+        return None
+
+    def status_call(timeout):
+        return session.get(endpoint, timeout=timeout)
+
+    try:
+        status = poll_json(status_call, "adapter/run/status", time.monotonic() + 5, logger)
+        if state := terminal(status):
+            return state
+    except Exception:
+        logger.warning("Could not read run %s before cancellation", run_id)
     try:
         response = session.post(f"{endpoint}/cancel", json={}, timeout=10)
         raise_for_status_logged(response, "adapter/run/cancel", logger)
+    except Exception:
+        logger.warning("Cancellation was not confirmed for run %s; checking terminal state", run_id)
+    try:
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
-            status = poll_json(lambda timeout: session.get(endpoint, timeout=timeout),
-                               "adapter/run/status", deadline, logger)
-            if status.get("state") in {"completed", "failed", "cancelled"}:
-                save(status["state"], result_url=status.get("result_url"),
-                     result_batch_id=status.get("result_batch_id"))
-                return
-            time.sleep(2)
+            if state := terminal(poll_json(status_call, "adapter/run/status", deadline, logger)):
+                return state
+            time.sleep(min(2, max(0, deadline - time.monotonic())))
     except Exception as exc:
         logger.warning("Could not confirm cancellation of run %s: %s", run_id, exc)
 
 
 def start_run(session, qira_url, device_id, variant, profile_id, repeats, action_core_version,
               device_name, android_build, qira_app_version, qira_package, logger, save,
-              get_current, lease_deadline, consent_approver: Optional[FarmConsentApprover] = None):
+              get_current, lease_deadline, unattended=False):
     busy = {"starting", "running", "cancelling"}
     if (get_current() or {}).get("state") in busy:
-        raise RuntimeError("User already has an active benchmark")
+        raise AdapterSetupError("adapter_busy", "shared")
 
     logger.info("Calling POST /api/adapter/connect (mode=farm, device_id=%s)...", device_id)
     save("connecting_unknown", device_id=device_id, variant=variant, endpoint=qira_url)
@@ -862,7 +838,7 @@ def start_run(session, qira_url, device_id, variant, profile_id, repeats, action
 
     runtime = ensure_paired_and_ready(
         session, qira_url, logger, save, lease_deadline,
-        device_id=device_id, consent_approver=consent_approver,
+        device_id=device_id, unattended=unattended,
     )
     if qira_package and runtime.get("qira_package") and runtime["qira_package"] != qira_package:
         raise RuntimeError("Adapter Qira package differs from the provisioning receipt")
@@ -883,7 +859,7 @@ def start_run(session, qira_url, device_id, variant, profile_id, repeats, action
     logger.info("Starting benchmark with config=%s", json.dumps(config))
     previous = get_current() or {}
     if previous.get("state") in busy:
-        raise RuntimeError("User already has an active benchmark")
+        raise AdapterSetupError("adapter_busy", "shared")
     if lease_deadline <= time.monotonic():
         raise TimeoutError("Lease budget expired before submitting benchmark")
     save("submitting", config=config, run_id=None, previous_id=previous.get("run_id") or previous.get("id"))

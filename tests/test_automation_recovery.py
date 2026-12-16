@@ -19,7 +19,6 @@ import requests
 
 from adrive import transfer
 from scripts import cron_manager as cron
-from scripts import farm_ui
 from scripts import provision_device as provision
 from scripts import qira_setup
 from scripts import run_qira_benchmark as benchmark
@@ -156,6 +155,55 @@ class TransferTests(Fixture):
 
 
 class PipelineTests(Fixture):
+    def test_benchmark_exit_is_not_the_completion_or_failover_contract(self):
+        cases = [
+            ({}, 0, "benchmark_completion_missing", False),
+            ({"state": "rejected", "failure_class": "configuration", "failure_reason": "adapter_http_401"},
+             1, "adapter_http_401", False),
+            ({"state": "running", "adapter_connected": True}, 1, "running", True),
+            ({"state": "completed", "adapter_connected": True}, 1, "benchmark_cleanup_pending", True),
+            ({"state": "completed"}, 1, "completed", False),
+        ]
+        for index, (record, exit_code, outcome, retained) in enumerate(cases):
+            with self.subTest(outcome=outcome):
+                root = self.root / str(index)
+                folder = root / "debug"
+                folder.mkdir(parents=True)
+                apk = folder / "debug.apk"
+                apk.write_bytes(b"debug")
+                helios.atomic_write_json(folder / "latest_build.json", {"sha1": "debug"})
+                journal = {"baseline": {}}
+                args = helios.parse_args(["--variant", "debug"])
+
+                def step(cmd, label, *_args, **_kwargs):
+                    if label.startswith("provision"):
+                        helios.atomic_write_json(Path(cmd[cmd.index("--lease-file") + 1]), {
+                            "device_id": "master-0139", "state": "allocated",
+                        })
+                        helios.atomic_write_json(Path(cmd[cmd.index("--state-file") + 1]), {
+                            "device_id": "master-0139", "helios_variant": "debug",
+                            "installed": True, "qira_setup_state": "ready",
+                        })
+                        return 0
+                    if record:
+                        helios.atomic_write_json(Path(cmd[cmd.index("--checkpoint") + 1]), {
+                            "device_id": "master-0139", "variant": "debug", "run_id": "r1", **record,
+                        })
+                    return exit_code
+
+                with patch.object(helios, "run_step", side_effect=step) as steps, \
+                        patch.object(benchmark, "validate_environment"), \
+                        patch.object(benchmark, "release_managed_lease", side_effect=lambda path, *_: path.unlink()):
+                    self.assertEqual(helios.run_benchmark_pipeline(
+                        args, root, ["debug"], {"debug": (True, True, apk)},
+                        root / "pipeline_debug.json", journal, LOG, Mock(),
+                    ), (outcome, int(outcome != "completed")))
+                self.assertEqual(steps.call_count, 2)
+                run = root / "runs" / journal["job"]["id"]
+                self.assertEqual((run / "lease.json").exists(), retained)
+                if record.get("state") == "completed":
+                    self.assertEqual(helios.read_checkpoint(run / "debug.benchmark.json")["state"], "completed")
+
     def test_release_retry_does_not_repeat_debug_and_failed_install_cannot_benchmark(self):
         args = helios.parse_args(["--base-dir", str(self.root)])
         journal = {"baseline": {}}
@@ -196,7 +244,7 @@ class PipelineTests(Fixture):
                 })
             else:
                 checkpoint = Path(command[command.index("--checkpoint") + 1])
-                helios.atomic_write_json(checkpoint, {"state": "completed", "device_id":
+                helios.atomic_write_json(checkpoint, {"state": "completed", "variant": variant, "run_id": variant, "device_id":
                                          command[command.index("--device-id") + 1]})
             return 0
 
@@ -209,10 +257,10 @@ class PipelineTests(Fixture):
         with patch.object(helios, "run_step", side_effect=fake_step), \
                 patch.object(benchmark, "validate_environment"), \
                 patch.object(benchmark, "release_managed_lease", side_effect=lambda path, *_: path.unlink(missing_ok=True)):
-            self.assertEqual(execute(), ("no_device_available", 1))
+            self.assertEqual(execute(), ("install_failed", 1))
             self.assertEqual(steps[:3], ["provision_device:debug", "run_qira_benchmark:debug", "provision_device:release"])
             release_failure = "login"
-            self.assertEqual(execute(), ("no_device_available", 1))
+            self.assertEqual(execute(), ("login_challenge", 1))
             self.assertNotIn("run_qira_benchmark:release", steps)
             release_failure = None
             self.assertEqual(execute(), ("completed", 0))
@@ -263,9 +311,14 @@ class PipelineTests(Fixture):
             dev_id = command[command.index("--device-id") + 1]
             checkpoint = Path(command[command.index("--checkpoint") + 1])
             if variant == "release" and dev_id == "master-0139":
-                helios.atomic_write_json(checkpoint, {"state": "failed", "device_id": dev_id})
+                helios.atomic_write_json(checkpoint, {
+                    "state": "device_offline", "device_id": dev_id, "failure_class": "device",
+                    "failure_reason": "device_offline",
+                })
                 return 1
-            helios.atomic_write_json(checkpoint, {"state": "completed", "device_id": dev_id})
+            helios.atomic_write_json(checkpoint, {
+                "state": "completed", "device_id": dev_id, "variant": variant, "run_id": variant,
+            })
             return 0
 
         with patch.object(helios, "run_step", side_effect=fake_step), \
@@ -280,6 +333,7 @@ class PipelineTests(Fixture):
         run = self.root / "runs" / journal["job"]["id"]
         self.assertEqual(helios.read_checkpoint(run / "debug.benchmark.json")["device_id"], "master-0139")
         self.assertEqual(helios.read_checkpoint(run / "release.benchmark.json")["device_id"], "master-0129")
+        self.assertEqual(len(list(run.glob("release.attempt-*.json"))), 1)
 
     def test_no_fallback_on_global_config_or_unresolved_run(self):
         args = helios.parse_args(["--base-dir", str(self.root), "--variant", "debug"])
@@ -411,6 +465,44 @@ class QiraSetupTests(unittest.IsolatedAsyncioTestCase):
 
 
 class AdapterTests(Fixture):
+    def test_unattended_blocks_pairing_without_supported_approval(self):
+        session = Mock()
+        session.get.return_value = self.runtime(paired=False)
+        session.post.side_effect = [
+            self.response({"status": "started", "request_id": "id", "pin": "654321"}),
+            self.response({"status": "pending"}),
+        ]
+        notify = Mock()
+        with self.assertRaisesRegex(benchmark.AdapterSetupError, "pairing_requires_supported_approval"):
+            benchmark.ensure_paired_and_ready(session, "https://api.test", LOG, notify,
+                                               device_id="phone", unattended=True)
+        self.assertEqual(session.post.call_count, 2)
+        notify.assert_not_called()
+
+    def test_unattended_blocks_unverified_capabilities(self):
+        session = Mock()
+        session.get.side_effect = [
+            self.runtime(paired=True),
+            self.runtime(paired=True, readiness="permissions_pending", permissions_ready=False),
+        ]
+        session.post.return_value = self.response({"status": "approved"})
+        with self.assertRaisesRegex(benchmark.AdapterSetupError, "capabilities_require_supported_approval"):
+            benchmark.ensure_paired_and_ready(session, "https://api.test", LOG,
+                                               device_id="phone", unattended=True)
+        self.assertEqual(session.post.call_count, 1)
+
+    def test_completion_racing_cancel_survives_cancel_conflict(self):
+        session = Mock()
+        session.get.side_effect = [
+            self.response({"state": "running"}),
+            self.response({"state": "completed", "result_batch_id": "batch1"}),
+        ]
+        session.post.return_value = self.response({}, 409)
+        save = Mock()
+        self.assertEqual(benchmark.cancel_and_confirm(session, "https://api.test", "r1", save, LOG), "completed")
+        save.assert_called_once_with("completed", result_url=None, result_batch_id="batch1",
+                                     failure_class=None, failure_reason=None)
+
     @staticmethod
     def response(data, status=200):
         response = requests.Response()
@@ -513,7 +605,9 @@ class AdapterTests(Fixture):
                 "--log-file", str(self.root / "bench.log"),
             ]), 1)
             session.post.assert_not_called()
-        self.assertEqual(helios.read_checkpoint(checkpoint), saved)
+        recovered = helios.read_checkpoint(checkpoint)
+        self.assertEqual({key: recovered[key] for key in saved}, saved)
+        self.assertEqual(recovered["failure_class"], "unknown")
 
     def test_submit_transport_failure_preserves_intent_before_request(self):
         session = Mock()
@@ -555,48 +649,7 @@ class AdapterTests(Fixture):
             self.assertFalse(any(call.args[0][0] == "install" for call in adb.call_args_list))
 
 
-class FarmUiTests(Fixture):
-    PAIRING_XML = (
-        "<hierarchy>"
-        '<node text="Permissions request" bounds="[0,0][100,50]" enabled="true"/>'
-        '<node text="Connect to Qira" bounds="[0,60][200,100]" enabled="true"/>'
-        '<node text="Confirm this app is showing the code 654321." bounds="[0,110][300,150]" enabled="true"/>'
-        '<node text="Done" bounds="[100,200][200,260]" enabled="true"/>'
-        "</hierarchy>"
-    )
-    CAPABILITY_XML_UNCHECKED = (
-        "<hierarchy>"
-        '<node text="Permissions request" bounds="[0,0][100,50]" enabled="true"/>'
-        '<node text="All" checkable="true" checked="false" bounds="[20,80][120,140]" enabled="true"/>'
-        '<node text="Done" bounds="[100,200][200,260]" enabled="true"/>'
-        "</hierarchy>"
-    )
-    CAPABILITY_XML_CHECKED = (
-        "<hierarchy>"
-        '<node text="Permissions request" bounds="[0,0][100,50]" enabled="true"/>'
-        '<node text="All" checkable="true" checked="true" bounds="[20,80][120,140]" enabled="true"/>'
-        '<node text="Done" bounds="[100,200][200,260]" enabled="true"/>'
-        "</hierarchy>"
-    )
-
-    def test_pairing_approval_verifies_pin_without_logging_it(self):
-        with patch.object(farm_ui, "farm_exec", return_value=self.PAIRING_XML) as exec_mock, \
-                self.assertLogs("test.automation", level="INFO") as logs:
-            self.assertFalse(farm_ui.approve_pairing_prompt(Mock(), "https://farm.test", "phone", "999999", LOG))
-            self.assertEqual(exec_mock.call_count, 1)  # Never tapped Done on mismatched PIN.
-            self.assertTrue(farm_ui.approve_pairing_prompt(Mock(), "https://farm.test", "phone", "654321", LOG))
-            self.assertIn("input tap 150 230", exec_mock.call_args.args[3])
-        self.assertNotIn("654321", "\n".join(logs.output))
-
-    def test_capability_approval_toggles_all_then_taps_done(self):
-        with patch.object(farm_ui, "farm_exec", side_effect=[
-            self.CAPABILITY_XML_UNCHECKED, "", self.CAPABILITY_XML_CHECKED, "",
-        ]) as exec_mock, patch.object(farm_ui.time, "sleep"):
-            self.assertTrue(farm_ui.approve_capability_prompt(Mock(), "https://farm.test", "phone", LOG))
-        commands = [c.args[3] for c in exec_mock.call_args_list]
-        self.assertIn("input tap 70 110", commands)
-        self.assertIn("input tap 150 230", commands)
-
+class FarmSelectionTests(Fixture):
     def test_device_priority_order_and_exclusions(self):
         payload = {"devices": [
             {"adb_id": "phone-c-06", "online": True},
@@ -623,13 +676,16 @@ class FarmUiTests(Fixture):
             ("marvel", "phone-c-06"),
         ])
 
-    def test_403_exec_falls_back_to_manual_wait(self):
-        approver = benchmark.FarmConsentApprover("https://farm.test", "fake", "phone", False, LOG)
-        with patch.object(farm_ui, "farm_login", return_value=Mock()), \
-                patch.object(farm_ui, "approve_pairing_prompt", side_effect=farm_ui.FarmExecForbidden("forbidden")):
-            self.assertFalse(approver.approve_pairing("654321"))
-            self.assertTrue(approver.disabled)
-        approver.close()
+    def test_reused_slot_rejects_conflicting_or_unidentified_product(self):
+        slot, family = provision.canonical_slot({"master-0129", "transport-serial"})
+        self.assertEqual(slot, "master-0129")
+        self.assertEqual(provision.verify_slot_product(family, "parker"), "makalu")
+        for product in ("zeus", "unrecognized"):
+            with self.assertRaises(provision.DeviceProvisionError):
+                provision.verify_slot_product(family, product)
+        self.assertEqual(provision.verify_slot_product("marvel", "internal-codename"), "marvel")
+        with self.assertRaises(provision.DeviceProvisionError):
+            provision.verify_slot_product("vantage", "parker")
 
 
 if __name__ == "__main__":

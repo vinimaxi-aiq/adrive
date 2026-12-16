@@ -281,6 +281,21 @@ def _entry_ids(entry: dict) -> set[str]:
     }
 
 
+def canonical_slot(ids, targets=DEVICES):
+    matches = [(slot, dev["name"]) for dev in targets for slot in dev["farm_ids"] if slot in ids]
+    matches = list(dict.fromkeys(matches))
+    if len(matches) != 1:
+        raise DeviceProvisionError("Farm entry does not resolve to exactly one registered slot")
+    return matches[0]
+
+
+def verify_slot_product(family, product):
+    observed = next((dev["name"] for dev in DEVICES if product in dev["aliases"]), None)
+    if observed == family or (not observed and product and family in {"vantage", "marvel"}):
+        return family
+    raise DeviceProvisionError("ADB product does not match the registered Farm slot")
+
+
 def match_farm_device(
     devices_payload: object,
     target_devices: list[dict],
@@ -619,6 +634,10 @@ def perform_fastboot_flash(
     raise TimeoutError(f"Timed out waiting for {target} to complete boot after flashing.")
 
 
+class DeviceProvisionError(RuntimeError):
+    """A failure confirmed against the selected handset."""
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     load_env_files()
     args = parse_args(argv)
@@ -656,12 +675,14 @@ def main(argv: Optional[list[str]] = None) -> int:
     lease_until = None
     setup_required = (args.managed_lease or args.qira_setup) and not args.dry_run
     login_state = "not_requested"
+    slot_id = None
 
-    def report_setup(state, device_id=None):
+    def report_setup(state, device_id=None, classification="unknown"):
         logger.info("Qira setup: %s", state)
         if args.setup_status_file:
             atomic_write_json(args.setup_status_file, {
                 "state": state, "device_id": device_id, "variant": args.helios_variant,
+                "failure_class": classification,
             })
 
     logger.info(
@@ -687,11 +708,11 @@ def main(argv: Optional[list[str]] = None) -> int:
             raise ValueError("Configured Helios package does not match the APK manifest")
         if setup_required:
             if not expected or (args.qira_package or os.getenv("QIRA_PACKAGE") or qira_setup.PACKAGE) != qira_setup.PACKAGE:
-                report_setup("setup_config_invalid")
+                report_setup("setup_config_invalid", classification="configuration")
                 return 1
             setup_error, setup_config = qira_setup.settings()
             if setup_error:
-                report_setup(setup_error)
+                report_setup(setup_error, classification="configuration")
                 return 1
 
         # 1. Login
@@ -708,7 +729,23 @@ def main(argv: Optional[list[str]] = None) -> int:
         if args.device_id:
             device_id = args.device_id.strip()
             allocated_device_id = device_id
-            device_name = target_devices[0]["name"] if args.device else device_id
+            lease = json.loads(args.lease_file.read_text(encoding="utf-8")) if args.lease_file else {}
+            if args.managed_lease and (lease.get("state") != "allocated" or lease.get("device_id") != device_id
+                                      or lease.get("farm_url", farm_url) != farm_url):
+                raise ValueError("Reuse does not match the managed Farm lease")
+            lease_until = lease.get("lease_until")
+            ids = {device_id.lower()}
+            if lease.get("slot_id"):
+                ids.add(lease["slot_id"])
+            elif not any(ids.intersection(dev["farm_ids"]) for dev in DEVICES):
+                response = session.get(f"{farm_url}/api/devices", timeout=30)
+                response.raise_for_status()
+                payload = response.json()
+                entries = payload if isinstance(payload, list) else payload.get("devices") or payload.get("items") or []
+                matches = [entry for entry in entries if isinstance(entry, dict) and ids & _entry_ids(entry)]
+                if len(matches) == 1:
+                    ids.update(_entry_ids(matches[0]))
+            slot_id, device_name = canonical_slot(ids, target_devices)
             logger.info("Reusing pre-allocated device_id=%s.", device_id)
         else:
             dev_resp = session.get(f"{farm_url}/api/devices", timeout=30)
@@ -718,9 +755,11 @@ def main(argv: Optional[list[str]] = None) -> int:
                 match = match_farm_device(devices_payload, target_devices, excluded_ids=excluded_ids)
                 if not match:
                     logger.error("No free matching device found on ADB Farm for %s.", [d["name"] for d in target_devices])
+                    report_setup("no_device_available", classification="unavailable")
                     return 2
 
                 farm_dev, device_name = match
+                slot_id, device_name = canonical_slot(_entry_ids(farm_dev), target_devices)
                 device_id = farm_dev.get("adb_id") or farm_dev.get("slot_id") or farm_dev.get("id")
                 if not isinstance(device_id, str) or not device_id.strip():
                     raise ValueError("Selected Farm device has no usable identifier")
@@ -742,7 +781,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                         args.lease_file.unlink(missing_ok=True)
                     excluded_ids.add(device_id.strip().lower())
                     continue
-                if 400 <= alloc_resp.status_code < 500 and args.lease_file:
+                if 400 <= alloc_resp.status_code < 500 and alloc_resp.status_code not in {408, 429} and args.lease_file:
                     args.lease_file.unlink(missing_ok=True)
                 alloc_resp.raise_for_status()
                 allocated_device_id = device_id
@@ -752,7 +791,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 if args.lease_file:
                     atomic_write_json(args.lease_file, {
                         "state": "allocated", "device_id": device_id, "lease_until": lease_until,
-                        "farm_url": farm_url,
+                        "farm_url": farm_url, "slot_id": slot_id,
                     })
                 logger.info("Allocated device %s (lease_ttl_sec=%d).", device_id, args.lease_ttl)
                 break
@@ -777,19 +816,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         run_adb(["wait-for-device"], logger, target=connect_target, timeout=60, check=True)
         product = run_adb(["shell", "getprop", "ro.product.device"], logger, target=connect_target,
                           timeout=20).stdout.strip().lower()
-        observed_device = next((dev["name"] for dev in DEVICES if product in dev["aliases"]), None)
-        known_farm_id = any(
-            device_id.strip().lower() in {fid.lower() for fid in dev.get("farm_ids", ())}
-            for dev in target_devices
-        )
-        if observed_device:
-            if not args.device_id and device_name != observed_device:
-                raise RuntimeError("ADB product differs from the device selected in Farm")
-            if observed_device not in {dev["name"] for dev in target_devices}:
-                raise RuntimeError("Leased device is outside the requested device set")
-            device_name = observed_device
-        elif (args.managed_lease or args.check_build) and not (product and known_farm_id):
-            raise RuntimeError("Cannot verify the leased phone's product")
+        verify_slot_product(device_name, product)
 
         # 6. Optional Android 17 build check + fastboot flash
         if args.check_build:
@@ -830,8 +857,11 @@ def main(argv: Optional[list[str]] = None) -> int:
             if args.dry_run:
                 logger.info("[dry-run] Would run: adb -s %s install -r -d %s", connect_target, apk_path)
             else:
-                install = run_adb(["install", "-r", "-d", str(apk_path)], logger, target=connect_target, timeout=180, check=True)
-                if "Success" not in install.stdout.splitlines():
+                install = run_adb(["install", "-r", "-d", str(apk_path)], logger, target=connect_target, timeout=180, check=False)
+                if re.search(r"\bINSTALL_FAILED_(?:INSUFFICIENT_STORAGE|UPDATE_INCOMPATIBLE|OLDER_SDK|NO_MATCHING_ABIS)\b",
+                             install.stdout + install.stderr):
+                    raise DeviceProvisionError("APK installation rejected by this handset")
+                if install.returncode or "Success" not in install.stdout.splitlines():
                     raise RuntimeError("ADB did not confirm APK installation")
                 logger.info("Successfully installed Helios APK %s on %s.", apk_path, device_name)
         else:
@@ -871,7 +901,14 @@ def main(argv: Optional[list[str]] = None) -> int:
         if setup_required:
             report_setup("checking_qira_session", device_id)
             login_state = qira_setup.run_setup(setup_config, connect_target)
-            report_setup(login_state, device_id)
+            classification = (
+                "device" if login_state in {"portal_not_ready", "account_mismatch"}
+                else "configuration" if login_state in {"setup_config_missing", "setup_config_invalid",
+                                                        "login_credentials_required", "harness_unavailable",
+                                                        "credentials_transport_blocked"}
+                else "unknown"
+            )
+            report_setup(login_state, device_id, classification)
             if login_state not in qira_setup.READY:
                 return 1
         qira_pkg = find_package_name(
@@ -884,6 +921,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         state_file = Path(args.state_file).expanduser().resolve()
         provision_state = {
             "device_id": device_id,
+            "slot_id": slot_id,
             "lease_until": lease_until,
             "device_name": device_name,
             "helios_variant": args.helios_variant,
@@ -906,6 +944,14 @@ def main(argv: Optional[list[str]] = None) -> int:
         else:
             logger.info("Provisioning steps complete for device_id=%s; closing ADB gateway", device_id)
     except Exception as exc:
+        if isinstance(exc, DeviceProvisionError):
+            report_setup("device_provision_failed", allocated_device_id, "device")
+        elif isinstance(exc, requests.HTTPError) and exc.response is not None and exc.response.status_code in {401, 403}:
+            report_setup("farm_access_denied", allocated_device_id, "configuration")
+        elif isinstance(exc, (requests.RequestException, TimeoutError)):
+            report_setup("provision_service_unavailable", allocated_device_id, "shared")
+        else:
+            report_setup("install_failed", allocated_device_id)
         logger.error("Device provisioning failed: %s", exc)
         return 1
     finally:
@@ -934,6 +980,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                 cleanup_failed = True
                 logger.warning("Failed to release allocation for %s: %s", allocated_device_id, exc)
         session.close()
+        if cleanup_failed:
+            report_setup("provision_cleanup_pending", allocated_device_id, "cleanup")
     return int(cleanup_failed)
 
 
