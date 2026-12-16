@@ -228,8 +228,14 @@ def worker():
             return "harness_unavailable"
         if qira_library.QIRA_PACKAGE != PACKAGE:
             return "setup_config_invalid"
+        def prepare_portal(serial: str) -> tuple[bool, str]:
+            ok, detail = device_portal.check(serial)
+            if ok:
+                return ok, detail
+            return device_portal.ensure(serial)
+
         try:
-            outcome = asyncio.run(ensure_session(motorun_library, qira_library, device_portal.check,
+            outcome = asyncio.run(ensure_session(motorun_library, qira_library, prepare_portal,
                                                  target, email, password, date.fromisoformat(data["dob"])))
         except Exception:
             outcome = "login_failed"
