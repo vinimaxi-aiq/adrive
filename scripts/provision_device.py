@@ -29,9 +29,10 @@ else:
     import qira_setup
 
 DEVICES = (
-    {"name": "wukong", "aliases": ("wukong", "zeus")},
-    {"name": "makalu", "aliases": ("makalu", "parker")},
-    {"name": "leap", "aliases": ("leap", "orion")},
+    {"name": "wukong", "aliases": ("wukong", "zeus"), "farm_ids": ("master-0139",)},
+    {"name": "makalu", "aliases": ("makalu", "parker"), "farm_ids": ("master-0129", "master-0126", "master-0111")},
+    {"name": "vantage", "aliases": ("vantage",), "farm_ids": ("phone-a-11", "phone-c-04")},
+    {"name": "marvel", "aliases": ("marvel",), "farm_ids": ("phone-c-06",)},
 )
 
 DEFAULT_ANDROID_BASE_DIR = "~/artifacts/android"
@@ -109,7 +110,13 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--device",
         action="append",
         default=None,
-        help="Preferred device(s): wukong/zeus, makalu/parker, leap/orion (repeatable or comma-separated)",
+        help="Preferred device(s) or farm IDs: wukong/zeus, makalu/parker, vantage, marvel (repeatable or comma-separated)",
+    )
+    parser.add_argument(
+        "--exclude-device-id",
+        action="append",
+        default=None,
+        help="ADB Farm device_id(s) to skip during priority selection (repeatable)",
     )
     parser.add_argument(
         "--device-id",
@@ -242,6 +249,9 @@ def resolve_target_devices(selected: Optional[list[str]]) -> list[dict]:
             if tok in dev["aliases"]:
                 found = dev
                 break
+            if any(tok == fid.lower() for fid in dev.get("farm_ids", ())):
+                found = {"name": dev["name"], "aliases": dev["aliases"], "farm_ids": (tok,)}
+                break
         if found is None:
             valid = ", ".join(f"{d['name']} ({'/'.join(d['aliases'])})" for d in DEVICES)
             raise ValueError(f"Unknown device '{tok}'. Valid devices: {valid}")
@@ -263,9 +273,18 @@ def is_device_free(device_entry: dict) -> bool:
     return True
 
 
+def _entry_ids(entry: dict) -> set[str]:
+    return {
+        str(entry.get(k)).strip().lower()
+        for k in ("adb_id", "slot_id", "id")
+        if entry.get(k)
+    }
+
+
 def match_farm_device(
     devices_payload: object,
     target_devices: list[dict],
+    excluded_ids: Optional[set[str]] = None,
 ) -> Optional[tuple[dict, str]]:
     if isinstance(devices_payload, dict):
         items = devices_payload.get("devices") or devices_payload.get("items") or []
@@ -274,17 +293,36 @@ def match_farm_device(
     else:
         return None
 
+    blocked = {eid.strip().lower() for eid in (excluded_ids or set()) if eid and eid.strip()}
+
     for target in target_devices:
-        aliases = target["aliases"]
-        for entry in items:
-            if not isinstance(entry, dict) or not is_device_free(entry):
-                continue
-            haystack = " ".join(
-                str(entry.get(k) or "")
-                for k in ("adb_id", "slot_id", "device", "product", "model", "codename", "name", "alias")
-            ).lower()
-            if any(alias in haystack for alias in aliases):
-                return entry, target["name"]
+        farm_ids = target.get("farm_ids") or ()
+        if farm_ids:
+            for fid in farm_ids:
+                fid_norm = fid.strip().lower()
+                if fid_norm in blocked:
+                    continue
+                for entry in items:
+                    if not isinstance(entry, dict) or not is_device_free(entry):
+                        continue
+                    eids = _entry_ids(entry)
+                    if eids & blocked:
+                        continue
+                    if fid_norm in eids:
+                        return entry, target["name"]
+        else:
+            aliases = target["aliases"]
+            for entry in items:
+                if not isinstance(entry, dict) or not is_device_free(entry):
+                    continue
+                if _entry_ids(entry) & blocked:
+                    continue
+                haystack = " ".join(
+                    str(entry.get(k) or "")
+                    for k in ("adb_id", "slot_id", "device", "product", "model", "codename", "name", "alias")
+                ).lower()
+                if any(alias in haystack for alias in aliases):
+                    return entry, target["name"]
     return None
 
 
@@ -666,6 +704,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         logger.info("Authenticated with ADB Farm (%s).", farm_url)
 
         # 2. Select or reuse device
+        excluded_ids = {eid.strip().lower() for eid in (args.exclude_device_id or []) if eid and eid.strip()}
         if args.device_id:
             device_id = args.device_id.strip()
             allocated_device_id = device_id
@@ -674,40 +713,49 @@ def main(argv: Optional[list[str]] = None) -> int:
         else:
             dev_resp = session.get(f"{farm_url}/api/devices", timeout=30)
             dev_resp.raise_for_status()
-            match = match_farm_device(dev_resp.json(), target_devices)
-            if not match:
-                logger.error("No free matching device found on ADB Farm for %s.", [d["name"] for d in target_devices])
-                return 2
+            devices_payload = dev_resp.json()
+            while True:
+                match = match_farm_device(devices_payload, target_devices, excluded_ids=excluded_ids)
+                if not match:
+                    logger.error("No free matching device found on ADB Farm for %s.", [d["name"] for d in target_devices])
+                    return 2
 
-            farm_dev, device_name = match
-            device_id = farm_dev.get("adb_id") or farm_dev.get("slot_id") or farm_dev.get("id")
-            if not isinstance(device_id, str) or not device_id.strip():
-                raise ValueError("Selected Farm device has no usable identifier")
-            logger.info("Selected free device '%s' (device_id=%s).", device_name, device_id)
+                farm_dev, device_name = match
+                device_id = farm_dev.get("adb_id") or farm_dev.get("slot_id") or farm_dev.get("id")
+                if not isinstance(device_id, str) or not device_id.strip():
+                    raise ValueError("Selected Farm device has no usable identifier")
+                logger.info("Selected free device '%s' (device_id=%s).", device_name, device_id)
 
-            # 3. Allocate device
-            if args.lease_file:
-                atomic_write_json(args.lease_file, {"state": "allocating", "device_id": device_id,
-                                                    "farm_url": farm_url})
-            requested_at = datetime.now(timezone.utc)
-            alloc_resp = session.post(
-                f"{farm_url}/api/devices/{quote(device_id, safe='')}/alloc",
-                json={"lease_ttl_sec": args.lease_ttl},
-                timeout=30,
-            )
-            if 400 <= alloc_resp.status_code < 500 and args.lease_file:
-                args.lease_file.unlink(missing_ok=True)
-            alloc_resp.raise_for_status()
-            allocated_device_id = device_id
-            lease_until = alloc_resp.json().get("device", {}).get("lease_until")
-            if not lease_until and args.lease_ttl:
-                lease_until = (requested_at + timedelta(seconds=args.lease_ttl)).isoformat()
-            if args.lease_file:
-                atomic_write_json(args.lease_file, {
-                    "state": "allocated", "device_id": device_id, "lease_until": lease_until,
-                    "farm_url": farm_url,
-                })
-            logger.info("Allocated device %s (lease_ttl_sec=%d).", device_id, args.lease_ttl)
+                # 3. Allocate device
+                if args.lease_file:
+                    atomic_write_json(args.lease_file, {"state": "allocating", "device_id": device_id,
+                                                        "farm_url": farm_url})
+                requested_at = datetime.now(timezone.utc)
+                alloc_resp = session.post(
+                    f"{farm_url}/api/devices/{quote(device_id, safe='')}/alloc",
+                    json={"lease_ttl_sec": args.lease_ttl},
+                    timeout=30,
+                )
+                if alloc_resp.status_code == 409:
+                    logger.warning("Device %s could not be allocated (409 Conflict); trying next priority device.", device_id)
+                    if args.lease_file:
+                        args.lease_file.unlink(missing_ok=True)
+                    excluded_ids.add(device_id.strip().lower())
+                    continue
+                if 400 <= alloc_resp.status_code < 500 and args.lease_file:
+                    args.lease_file.unlink(missing_ok=True)
+                alloc_resp.raise_for_status()
+                allocated_device_id = device_id
+                lease_until = alloc_resp.json().get("device", {}).get("lease_until")
+                if not lease_until and args.lease_ttl:
+                    lease_until = (requested_at + timedelta(seconds=args.lease_ttl)).isoformat()
+                if args.lease_file:
+                    atomic_write_json(args.lease_file, {
+                        "state": "allocated", "device_id": device_id, "lease_until": lease_until,
+                        "farm_url": farm_url,
+                    })
+                logger.info("Allocated device %s (lease_ttl_sec=%d).", device_id, args.lease_ttl)
+                break
 
         # 4. Open ADB gateway
         device_url = f"{farm_url}/api/devices/{quote(device_id, safe='')}"
@@ -730,13 +778,17 @@ def main(argv: Optional[list[str]] = None) -> int:
         product = run_adb(["shell", "getprop", "ro.product.device"], logger, target=connect_target,
                           timeout=20).stdout.strip().lower()
         observed_device = next((dev["name"] for dev in DEVICES if product in dev["aliases"]), None)
+        known_farm_id = any(
+            device_id.strip().lower() in {fid.lower() for fid in dev.get("farm_ids", ())}
+            for dev in target_devices
+        )
         if observed_device:
             if not args.device_id and device_name != observed_device:
                 raise RuntimeError("ADB product differs from the device selected in Farm")
             if observed_device not in {dev["name"] for dev in target_devices}:
                 raise RuntimeError("Leased device is outside the requested device set")
             device_name = observed_device
-        elif args.managed_lease or args.check_build:
+        elif (args.managed_lease or args.check_build) and not (product and known_farm_id):
             raise RuntimeError("Cannot verify the leased phone's product")
 
         # 6. Optional Android 17 build check + fastboot flash

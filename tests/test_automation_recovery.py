@@ -176,6 +176,9 @@ class PipelineTests(Fixture):
             steps.append(label)
             script, variant = label.split(":")
             if script == "provision_device":
+                if "--exclude-device-id" in command:
+                    # Simulate no remaining free devices on fallback within the same run.
+                    return 2
                 if variant == "release" and release_failure == "install":
                     return 1
                 lease = Path(command[command.index("--lease-file") + 1])
@@ -206,10 +209,10 @@ class PipelineTests(Fixture):
         with patch.object(helios, "run_step", side_effect=fake_step), \
                 patch.object(benchmark, "validate_environment"), \
                 patch.object(benchmark, "release_managed_lease", side_effect=lambda path, *_: path.unlink(missing_ok=True)):
-            self.assertEqual(execute(), ("install_failed", 1))
-            self.assertEqual(steps, ["provision_device:debug", "run_qira_benchmark:debug", "provision_device:release"])
+            self.assertEqual(execute(), ("no_device_available", 1))
+            self.assertEqual(steps[:3], ["provision_device:debug", "run_qira_benchmark:debug", "provision_device:release"])
             release_failure = "login"
-            self.assertEqual(execute(), ("login_challenge", 1))
+            self.assertEqual(execute(), ("no_device_available", 1))
             self.assertNotIn("run_qira_benchmark:release", steps)
             release_failure = None
             self.assertEqual(execute(), ("completed", 0))
@@ -218,6 +221,88 @@ class PipelineTests(Fixture):
             self.assertEqual(execute(), ("no_change", 0))
         run = self.root / "runs" / journal["job"]["id"]
         self.assertEqual(helios.read_checkpoint(run / "release.benchmark.json")["device_id"], "replacement-phone")
+
+    def test_device_fallback_switches_on_benchmark_failure_and_completes(self):
+        args = helios.parse_args(["--base-dir", str(self.root)])
+        journal = {"baseline": {}}
+        variants = ["debug", "release"]
+        results = {}
+        for variant in variants:
+            folder = self.root / variant
+            folder.mkdir()
+            path = folder / "app.apk"
+            path.write_bytes(variant.encode())
+            helios.atomic_write_json(folder / "latest_build.json", {"filename": path.name, "sha1": variant})
+            results[variant] = (True, True, path)
+
+        released = []
+
+        def fake_release(lease_path, *_):
+            if lease_path.exists():
+                released.append(helios.read_checkpoint(lease_path).get("device_id"))
+                lease_path.unlink(missing_ok=True)
+
+        def fake_step(command, label, logger, observe=None, *, lock_fds=()):
+            script, variant = label.split(":")
+            if script == "provision_device":
+                excluded = {
+                    command[i + 1]
+                    for i, tok in enumerate(command)
+                    if tok == "--exclude-device-id"
+                }
+                lease = Path(command[command.index("--lease-file") + 1])
+                prior = helios.read_checkpoint(lease)
+                device = prior.get("device_id") or ("master-0129" if "master-0139" in excluded else "master-0139")
+                helios.atomic_write_json(lease, {"device_id": device, "state": "allocated", "lease_until":
+                                         (datetime.now(timezone.utc) + timedelta(hours=4)).isoformat()})
+                receipt = Path(command[command.index("--state-file") + 1])
+                helios.atomic_write_json(receipt, {
+                    "installed": True, "helios_variant": variant, "device_id": device, "qira_setup_state": "ready",
+                })
+                return 0
+            dev_id = command[command.index("--device-id") + 1]
+            checkpoint = Path(command[command.index("--checkpoint") + 1])
+            if variant == "release" and dev_id == "master-0139":
+                helios.atomic_write_json(checkpoint, {"state": "failed", "device_id": dev_id})
+                return 1
+            helios.atomic_write_json(checkpoint, {"state": "completed", "device_id": dev_id})
+            return 0
+
+        with patch.object(helios, "run_step", side_effect=fake_step), \
+                patch.object(benchmark, "validate_environment"), \
+                patch.object(benchmark, "release_managed_lease", side_effect=fake_release):
+            outcome = helios.run_benchmark_pipeline(
+                args, self.root, variants, results, self.root / "pipeline_all.json",
+                journal, LOG, Mock(),
+            )
+        self.assertEqual(outcome, ("completed", 0))
+        self.assertIn("master-0139", released)
+        run = self.root / "runs" / journal["job"]["id"]
+        self.assertEqual(helios.read_checkpoint(run / "debug.benchmark.json")["device_id"], "master-0139")
+        self.assertEqual(helios.read_checkpoint(run / "release.benchmark.json")["device_id"], "master-0129")
+
+    def test_no_fallback_on_global_config_or_unresolved_run(self):
+        args = helios.parse_args(["--base-dir", str(self.root), "--variant", "debug"])
+        folder = self.root / "debug"
+        folder.mkdir()
+        path = folder / "app.apk"
+        path.write_bytes(b"debug")
+        helios.atomic_write_json(folder / "latest_build.json", {"filename": path.name, "sha1": "debug"})
+        results = {"debug": (True, True, path)}
+
+        def fail_config(command, label, logger, observe=None, *, lock_fds=()):
+            status_file = Path(command[command.index("--setup-status-file") + 1])
+            helios.atomic_write_json(status_file, {"state": "setup_config_missing"})
+            return 1
+
+        with patch.object(helios, "run_step", side_effect=fail_config) as step_mock, \
+                patch.object(benchmark, "validate_environment"):
+            out = helios.run_benchmark_pipeline(
+                args, self.root, ["debug"], results, self.root / "pipeline_debug.json",
+                {"baseline": {}}, LOG, Mock(),
+            )
+        self.assertEqual(out, ("setup_config_missing", 1))
+        self.assertEqual(step_mock.call_count, 1)
 
     @unittest.skipIf(helios.fcntl is None, "requires Linux flock")
     def test_manual_single_variant_and_cron_all_share_one_cache_lock(self):
@@ -456,10 +541,10 @@ class AdapterTests(Fixture):
                 patch.object(provision.requests, "Session") as factory, \
                 patch.object(provision, "run_adb") as adb:
             session = factory.return_value
-            session.post.side_effect = [self.response({}), self.response({"device": {"adb_id": "phone"}}),
+            session.post.side_effect = [self.response({}), self.response({"device": {"adb_id": "master-0139"}}),
                                         self.response({"endpoint": {"connect_target": "test:5555"}}),
                                         self.response({})]
-            session.get.return_value = self.response({"devices": [{"adb_id": "phone", "product": "zeus"}]})
+            session.get.return_value = self.response({"devices": [{"adb_id": "master-0139", "product": "zeus"}]})
             session.delete.return_value = self.response({})
             adb.return_value = subprocess.CompletedProcess("adb", 0, "wukong\n", "")
             self.assertEqual(provision.main([
@@ -511,6 +596,32 @@ class FarmUiTests(Fixture):
         commands = [c.args[3] for c in exec_mock.call_args_list]
         self.assertIn("input tap 70 110", commands)
         self.assertIn("input tap 150 230", commands)
+
+    def test_device_priority_order_and_exclusions(self):
+        payload = {"devices": [
+            {"adb_id": "phone-c-06", "online": True},
+            {"adb_id": "phone-a-11", "online": True},
+            {"adb_id": "master-0126", "online": True},
+            {"adb_id": "master-0129", "online": True},
+            {"adb_id": "master-0139", "online": True},
+        ]}
+        targets = provision.resolve_target_devices(None)
+        picked = []
+        excluded = set()
+        while True:
+            match = provision.match_farm_device(payload, targets, excluded_ids=excluded)
+            if not match:
+                break
+            entry, name = match
+            picked.append((name, entry["adb_id"]))
+            excluded.add(entry["adb_id"])
+        self.assertEqual(picked, [
+            ("wukong", "master-0139"),
+            ("makalu", "master-0129"),
+            ("makalu", "master-0126"),
+            ("vantage", "phone-a-11"),
+            ("marvel", "phone-c-06"),
+        ])
 
     def test_403_exec_falls_back_to_manual_wait(self):
         approver = benchmark.FarmConsentApprover("https://farm.test", "fake", "phone", False, LOG)

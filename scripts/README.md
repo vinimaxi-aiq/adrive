@@ -29,7 +29,7 @@ flowchart TD
 | --- | --- | --- |
 | `sync_helios_apk.py` | Polls `adrive find-latest-apk` (`--variant all` -> `debug` & `release`), verifies size, installs on ADB Farm (`--provision` default), and runs Qira-Benchmarks (`--benchmark` default). | Every 2 hours (`0 */2 * * *`) |
 | `sync_android_builds.py` | Polls `adrive find-latest` for `makalu` (`parker`/`makalu_US`), `leap` (`Orion`/`leap_US`), and `wukong` (`Zeus`/`wukong_US`), downloads ~20 GB fastboot builds, verifies size, and deletes the old build. | Disabled by default (`0 */12 * * *` when enabled) |
-| `provision_device.py` | Allocates or reuses a Farm phone, installs the APK, and records the installed package and versions. Standalone success keeps the lease; a dry run returns a lease it allocated. | Triggered by `sync_helios_apk.py` or manual |
+| `provision_device.py` | Allocates or reuses a Farm phone in priority order (`wukong` -> `makalu` -> `vantage` -> `marvel`), installs the APK, and records the installed package and versions. Standalone success keeps the lease; a dry run returns a lease it allocated. | Triggered by `sync_helios_apk.py` or manual |
 | `run_qira_benchmark.py` | Connects Qira-Benchmarks Adapter Web (`/api/adapter/*`) to the leased farm device, handles `pair/start` + `pair/poll` + `pair/prepare`, runs the profile (`visibility: "everyone"`), polls until completion, and releases the farm lease. | Triggered by `sync_helios_apk.py` or manual |
 | `install_all_crons.sh` | Reads `cron_jobs.conf` and idempotently applies only changed cron jobs (no-op if unchanged). | Master cron setup |
 | `install_helios_cron.sh` | Registers or uninstalls an individually managed Helios schedule. | Manual override; normally use the master installer |
@@ -183,6 +183,18 @@ Use Python 3.10+ with `requests` and `python-dotenv` installed in the interprete
   ```
   If the phone is older, this fails before rebooting it: the documented Farm gateway does not provide device-specific fastboot transport. Leave this flag off for normal APK-only provisioning.
 - **Priority rule:** Automatic/cron runs of `sync_helios_apk.py` defer if `sync_android_builds.py` holds `~/artifacts/.android_sync_priority.lock`; interactive bash runs bypass it automatically with no extra flag.
+
+## Device Priority & Fallback Rules
+
+1. **Priority order:** `provision_device.py` selects the first free online device in this exact order:
+   - `wukong` (`zeus`): `master-0139`
+   - `makalu` (`parker`): `master-0129`, `master-0126`, `master-0111`
+   - `vantage`: `phone-a-11`, `phone-c-04`
+   - `marvel`: `phone-c-06`
+2. **Completion requirement:** A benchmark only counts as succeeded when Qira-Benchmarks reports `state == "completed"`.
+3. **Automatic device fallback:** If provisioning, Qira setup, pairing/consent, or the benchmark fails with a device-specific error, `sync_helios_apk.py` releases that device's lease, adds its ID to `--exclude-device-id`, and retries the failed variant on the next priority device. Global configuration errors and unresolved remote runs (`submitting` / `running` / `connecting_unknown`) stop without switching devices.
+
+---
 
 ## Recovery and live verification
 

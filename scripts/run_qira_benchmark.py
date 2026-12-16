@@ -27,9 +27,10 @@ else:
     from qira_setup import READY as QIRA_READY
 
 DEVICES = (
-    {"name": "wukong", "aliases": ("wukong", "zeus")},
-    {"name": "makalu", "aliases": ("makalu", "parker")},
-    {"name": "leap", "aliases": ("leap", "orion")},
+    {"name": "wukong", "aliases": ("wukong", "zeus"), "farm_ids": ("master-0139",)},
+    {"name": "makalu", "aliases": ("makalu", "parker"), "farm_ids": ("master-0129", "master-0126", "master-0111")},
+    {"name": "vantage", "aliases": ("vantage",), "farm_ids": ("phone-a-11", "phone-c-04")},
+    {"name": "marvel", "aliases": ("marvel",), "farm_ids": ("phone-c-06",)},
 )
 
 DEFAULT_PROVISION_STATE = "~/artifacts/provision/last_provision.json"
@@ -275,29 +276,54 @@ def allocate_farm_device(
     targets = list(DEVICES)
     if preferred_device:
         tok = preferred_device.strip().lower()
-        targets = [d for d in DEVICES if tok in d["aliases"]] or [{"name": tok, "aliases": (tok,)}]
+        targets = [
+            d for d in DEVICES
+            if tok in d["aliases"] or tok in {fid.lower() for fid in d.get("farm_ids", ())}
+        ] or [{"name": tok, "aliases": (tok,), "farm_ids": ()}]
 
     selected_entry = None
     selected_name = None
     for target in targets:
-        for entry in items:
-            if not isinstance(entry, dict):
-                continue
-            if entry.get("allocated") or entry.get("leased") or entry.get("lease_owner") or entry.get("owner"):
-                continue
-            state = str(entry.get("state") or entry.get("status") or "").strip().lower()
-            if state in {"offline", "disconnected", "busy", "allocated", "leased", "reserved"}:
-                continue
-            if "online" in entry and not entry["online"]:
-                continue
-            haystack = " ".join(
-                str(entry.get(k) or "")
-                for k in ("adb_id", "slot_id", "device", "product", "model", "codename", "name", "alias")
-            ).lower()
-            if any(alias in haystack for alias in target["aliases"]):
-                selected_entry = entry
-                selected_name = target["name"]
-                break
+        farm_ids = target.get("farm_ids") or ()
+        if farm_ids:
+            for fid in farm_ids:
+                fid_norm = fid.lower()
+                for entry in items:
+                    if not isinstance(entry, dict):
+                        continue
+                    if entry.get("allocated") or entry.get("leased") or entry.get("lease_owner") or entry.get("owner"):
+                        continue
+                    state = str(entry.get("state") or entry.get("status") or "").strip().lower()
+                    if state in {"offline", "disconnected", "busy", "allocated", "leased", "reserved"}:
+                        continue
+                    if "online" in entry and not entry["online"]:
+                        continue
+                    entry_ids = {str(entry.get(k)).strip().lower() for k in ("adb_id", "slot_id", "id") if entry.get(k)}
+                    if fid_norm in entry_ids:
+                        selected_entry = entry
+                        selected_name = target["name"]
+                        break
+                if selected_entry:
+                    break
+        else:
+            for entry in items:
+                if not isinstance(entry, dict):
+                    continue
+                if entry.get("allocated") or entry.get("leased") or entry.get("lease_owner") or entry.get("owner"):
+                    continue
+                state = str(entry.get("state") or entry.get("status") or "").strip().lower()
+                if state in {"offline", "disconnected", "busy", "allocated", "leased", "reserved"}:
+                    continue
+                if "online" in entry and not entry["online"]:
+                    continue
+                haystack = " ".join(
+                    str(entry.get(k) or "")
+                    for k in ("adb_id", "slot_id", "device", "product", "model", "codename", "name", "alias")
+                ).lower()
+                if any(alias in haystack for alias in target["aliases"]):
+                    selected_entry = entry
+                    selected_name = target["name"]
+                    break
         if selected_entry:
             break
 

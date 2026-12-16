@@ -394,6 +394,7 @@ def build_provision_cmd(
     apk_path: Optional[Path] = None,
     device_id: Optional[str] = None,
     state_file: Optional[Path] = None,
+    excluded_ids: Optional[list[str]] = None,
 ) -> list[str]:
     provision_script = Path(__file__).resolve().parent / "provision_device.py"
     cmd = [
@@ -406,6 +407,9 @@ def build_provision_cmd(
         cmd.extend(["--apk-path", str(apk_path)])
     if device_id:
         cmd.extend(["--device-id", device_id])
+    if excluded_ids:
+        for eid in excluded_ids:
+            cmd.extend(["--exclude-device-id", eid])
     if state_file:
         cmd.extend(["--state-file", str(state_file), "--managed-lease"])
     if args.check_build:
@@ -548,54 +552,107 @@ def run_benchmark_pipeline(args, base_dir, variants, results, pipeline, journal,
         if path is None or not path.is_file():
             raise RuntimeError(f"No verified APK for {variant}")
 
+    global_setup_errors = frozenset({
+        "setup_config_missing",
+        "setup_config_invalid",
+        "harness_unavailable",
+        "login_credentials_required",
+        "credentials_transport_blocked",
+    })
+    failed_devices: list[str] = []
+
     try:
         for variant, checkpoint in remaining:
-            state = read_checkpoint(checkpoint)
             handoff = directory / f"{variant}.provision.json"
             setup_status = directory / f"{variant}.setup.json"
-            lease = read_checkpoint(lease_file)
-            if lease and lease.get("state") != "allocated":
-                raise RuntimeError(f"Allocation outcome unknown; reconcile {lease_file} before retrying")
-            device = lease.get("device_id")
-            if (state.get("state") not in runner.UNRESOLVED_STATES | {"completed"}
-                    and not state.get("adapter_connected")):
-                if device and not runner.lease_valid(lease, 300):
-                    runner.release_managed_lease(lease_file, args.farm_url, args.insecure, logger)
-                    device = None
-                cmd = build_provision_cmd(args, variant, results[variant][2], device, handoff)
-                cmd.extend(["--lease-file", str(lease_file), "--lease-ttl", "18000",
-                            "--setup-status-file", str(setup_status)])
-                setup_status.unlink(missing_ok=True)
-                handoff.unlink(missing_ok=True)
+            while True:
+                state = read_checkpoint(checkpoint)
+                lease = read_checkpoint(lease_file)
+                if lease and lease.get("state") != "allocated":
+                    raise RuntimeError(f"Allocation outcome unknown; reconcile {lease_file} before retrying")
+                device = lease.get("device_id")
+                is_unresolved = (
+                    state.get("state") in runner.UNRESOLVED_STATES
+                    or state.get("adapter_connected")
+                )
+                if state.get("state") != "completed" and not is_unresolved:
+                    if device and not runner.lease_valid(lease, 300):
+                        runner.release_managed_lease(lease_file, args.farm_url, args.insecure, logger)
+                        device = None
+                    cmd = build_provision_cmd(
+                        args, variant, results[variant][2], device, handoff,
+                        excluded_ids=None if device else failed_devices,
+                    )
+                    cmd.extend(["--lease-file", str(lease_file), "--lease-ttl", "18000",
+                                "--setup-status-file", str(setup_status)])
+                    setup_status.unlink(missing_ok=True)
+                    handoff.unlink(missing_ok=True)
 
-                def observe_setup(line):
-                    if line.rstrip().endswith("Qira setup: checking_qira_session"):
-                        report("checking_qira_session", variant)
+                    def observe_setup(line):
+                        if line.rstrip().endswith("Qira setup: checking_qira_session"):
+                            report("checking_qira_session", variant)
 
-                if run_step(cmd, f"provision_device:{variant}", logger, observe_setup, lock_fds=lock_fds):
-                    setup_result = read_checkpoint(setup_status).get("state")
-                    return (setup_result if setup_result in qira_setup.STATES - qira_setup.READY
-                            else "install_failed"), 1
-                receipt = read_checkpoint(handoff)
-                device = read_checkpoint(lease_file).get("device_id")
-                if (not device or receipt.get("device_id") != device or receipt.get("helios_variant") != variant
-                        or not receipt.get("installed") or receipt.get("qira_setup_state") not in qira_setup.READY):
-                    raise RuntimeError(f"Invalid provisioning receipt for {variant}")
-            cmd = build_benchmark_cmd(args, variant, device, state_file=handoff, checkpoint=checkpoint)
-            def observe(line):
-                # The child commits pairing/consent state before logging its
-                # next step. Read its checkpoint instead of parsing API text.
-                if "Open Farm viewer for " in line:
-                    phase = read_checkpoint(checkpoint).get("state")
-                    if phase in runner.OPERATOR_STATES:
-                        report(phase, variant)
-                elif "Benchmark started (run_id=" in line:
-                    report("benchmark_running", variant)
+                    prov_rc = run_step(cmd, f"provision_device:{variant}", logger, observe_setup, lock_fds=lock_fds)
+                    if prov_rc:
+                        if prov_rc == 2:
+                            return "no_device_available", 1
+                        setup_info = read_checkpoint(setup_status)
+                        setup_result = setup_info.get("state")
+                        if setup_result in global_setup_errors:
+                            return setup_result, 1
+                        lease_after = read_checkpoint(lease_file)
+                        if lease_after and lease_after.get("state") != "allocated":
+                            return "install_failed", 1
+                        bad_device = (lease_after or {}).get("device_id") or setup_info.get("device_id") or device
+                        if lease_after.get("state") == "allocated":
+                            runner.release_managed_lease(lease_file, args.farm_url, args.insecure, logger)
+                        if bad_device and bad_device not in failed_devices:
+                            failed_devices.append(bad_device)
+                            logger.warning(
+                                "Provisioning failed on device %s (%s); switching to next priority device.",
+                                bad_device,
+                                setup_result or "install_failed",
+                            )
+                            continue
+                        return (setup_result if setup_result in qira_setup.STATES - qira_setup.READY
+                                else "install_failed"), 1
 
-            if run_step(cmd, f"run_qira_benchmark:{variant}", logger, observe, lock_fds=lock_fds):
-                state = read_checkpoint(checkpoint).get("state")
-                return (state if state in runner.UNRESOLVED_STATES | runner.OPERATOR_STATES
-                        | runner.SETUP_FAILURE_STATES else "benchmark_failed"), 1
+                    receipt = read_checkpoint(handoff)
+                    device = read_checkpoint(lease_file).get("device_id")
+                    if (not device or receipt.get("device_id") != device or receipt.get("helios_variant") != variant
+                            or not receipt.get("installed") or receipt.get("qira_setup_state") not in qira_setup.READY):
+                        raise RuntimeError(f"Invalid provisioning receipt for {variant}")
+
+                cmd = build_benchmark_cmd(args, variant, device, state_file=handoff, checkpoint=checkpoint)
+                def observe(line):
+                    # The child commits pairing/consent state before logging its
+                    # next step. Read its checkpoint instead of parsing API text.
+                    if "Open Farm viewer for " in line:
+                        phase = read_checkpoint(checkpoint).get("state")
+                        if phase in runner.OPERATOR_STATES:
+                            report(phase, variant)
+                    elif "Benchmark started (run_id=" in line:
+                        report("benchmark_running", variant)
+
+                if run_step(cmd, f"run_qira_benchmark:{variant}", logger, observe, lock_fds=lock_fds):
+                    bench_record = read_checkpoint(checkpoint)
+                    st = bench_record.get("state")
+                    if st in runner.UNRESOLVED_STATES or bench_record.get("adapter_connected"):
+                        return (st if st in runner.UNRESOLVED_STATES else "benchmark_failed"), 1
+                    if device and device not in failed_devices:
+                        runner.release_managed_lease(lease_file, args.farm_url, args.insecure, logger)
+                        failed_devices.append(device)
+                        checkpoint.unlink(missing_ok=True)
+                        handoff.unlink(missing_ok=True)
+                        logger.warning(
+                            "Benchmark failed on device %s (%s); switching to next priority device.",
+                            device,
+                            st or "benchmark_failed",
+                        )
+                        continue
+                    return (st if st in runner.OPERATOR_STATES | runner.SETUP_FAILURE_STATES
+                            else "benchmark_failed"), 1
+                break
         job["complete"] = True
         job["keep_lease"] = args.keep_lease
         journal["baseline"] = identity
