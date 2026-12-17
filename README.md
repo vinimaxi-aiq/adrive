@@ -137,6 +137,7 @@ Looks inside `{repo}/{app_path}` for the **single most recent** software release
 ```bash
 adrive find-latest-apk --repo apps_repo --app-path app_name/develop
 adrive find-latest-apk --repo apps_repo --app-path app_name/develop --variant release
+adrive find-latest-apk --repo apps_repo --app-path app_name/develop --version 421
 adrive find-latest-apk --repo apps_repo --app-path app_name/develop | adrive download --from-json - --out-dir ./builds --verify --if-newer
 ```
 
@@ -144,6 +145,7 @@ adrive find-latest-apk --repo apps_repo --app-path app_name/develop | adrive dow
 * `--app-path APP_PATH`: Base subpath inside the apps repository (required via `--app-path` or `ARTIFACTORY_APPS_PATH`).
 * `--variant {debug,priv,release}`: APK variant under `android/` (default: `debug`).
 * `--pattern PATTERN`: APK filename glob pattern (default: `*.apk`).
+* `--version VERSION`: Optional build/version token (e.g. `421` matching `qira-android-beta_2026_12_15-421.apk`); scans across software folders newest-first.
 * `--json`: Output JSON (default).
 * `--text`: Output human-readable text instead of JSON.
 
@@ -156,6 +158,10 @@ Downloads an artifact with a live progress bar (using four validated range reque
 * `--name NAME`: Exact filename.
 * `--id SHA1`: SHA-1 hash (resolves via REST Checksum Search across the entire repository).
 * `--last`: Download the most recently modified file in the resolved path.
+* `--version VERSION`: Download the newest artifact matching a build/version token (e.g. `421`). Works with `--app-path` / `--variant` (or `ARTIFACTORY_APPS_PATH`) for APKs, or with `--path` for general Artifactory folders.
+* `--app-path APP_PATH`: Base subpath inside the apps repository when downloading an APK by `--version`.
+* `--variant {debug,priv,release}`: APK variant under `android/` when downloading by `--version`.
+* `--pattern PATTERN`: Optional filename glob filter when downloading by `--version`.
 * `--download-url URL`: Full `download_url` (e.g. from `find-latest` or `find-latest-apk` JSON).
 * `--item-path PATH`: Full `path` inside the repository (e.g. from `find-latest` JSON).
 * `--from-json FILE_OR_DASH`: Path to a JSON file from `find-latest` / `find-latest-apk`, or `-` to read from `stdin`.

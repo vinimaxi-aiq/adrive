@@ -933,6 +933,77 @@ class FarmSelectionTests(Fixture):
             with self.assertRaisesRegex(RuntimeError, "Pending benchmark inputs changed"):
                 execute(saved)
 
+    def test_version_matching_and_discovery_across_folders(self):
+        from adrive import discovery
+
+        self.assertTrue(discovery._matches_version(
+            "beta_2026_12_15_421/android/debug/qira-android-beta_2026_12_15-421.apk", "421"
+        ))
+        self.assertFalse(discovery._matches_version(
+            "beta_2026_12_15_421/android/debug/qira-android-beta_2026_12_15-421.apk", "42"
+        ))
+        self.assertFalse(discovery._matches_version(
+            "beta_2026_12_15_4210/android/debug/qira-android-beta_2026_12_15-4210.apk", "421"
+        ))
+        self.assertFalse(discovery._matches_version(
+            "beta_2026_12_15_1421/android/debug/qira-android-beta_2026_12_15-1421.apk", "421"
+        ))
+
+        listing = Mock(status_code=200)
+        listing.json.return_value = {"files": [
+            {
+                "uri": "/beta_2026_12_16_423/android/debug/qira-android-beta_2026_12_16-423.apk",
+                "folder": "false", "size": 100, "lastModified": "2026-12-16T10:00:00Z", "sha1": "s423",
+            },
+            {
+                "uri": "/beta_2026_12_15_421/android/debug/qira-android-beta_2026_12_15-421.apk",
+                "folder": "false", "size": 99, "lastModified": "2026-12-15T10:00:00Z", "sha1": "s421",
+            },
+        ]}
+        with patch.dict(os.environ, {
+            "ARTIFACTORY_USER": "u", "ARTIFACTORY_API_KEY": "k",
+            "ARTIFACTORY_URL": "https://art.test", "ARTIFACTORY_APPS_REPO": "apps",
+            "ARTIFACTORY_APPS_PATH": "helios/main",
+        }), patch.object(discovery.requests, "get", return_value=listing):
+            res = discovery.find_latest_apk(version="421", emit_output=False)
+        self.assertEqual(res["filename"], "qira-android-beta_2026_12_15-421.apk")
+        self.assertEqual(res["software_folder"], "beta_2026_12_15_421")
+        self.assertEqual(res["sha1"], "s421")
+
+    def test_download_by_version_resolves_and_downloads_apk(self):
+        from adrive import discovery
+        from unittest.mock import MagicMock
+
+        listing = Mock(status_code=200)
+        listing.json.return_value = {"files": [
+            {
+                "uri": "/beta_2026_12_16_423/android/release/qira-android-beta_2026_12_16-423.apk",
+                "folder": "false", "size": 3, "lastModified": "2026-12-16T10:00:00Z", "sha1": "s423",
+            },
+            {
+                "uri": "/beta_2026_12_15_421/android/release/qira-android-beta_2026_12_15-421.apk",
+                "folder": "false", "size": 3, "lastModified": "2026-12-15T10:00:00Z",
+                "sha1": hashlib.sha1(b"apk").hexdigest(),
+            },
+        ]}
+        stream_resp = MagicMock(status_code=200, headers={"content-length": "3", "Content-Length": "3"})
+        stream_resp.__enter__.return_value = stream_resp
+        stream_resp.raw.read.side_effect = [b"apk", b""]
+        out_dir = self.root / "dl"
+        with patch.dict(os.environ, {
+            "ARTIFACTORY_USER": "u", "ARTIFACTORY_API_KEY": "k",
+            "ARTIFACTORY_URL": "https://art.test", "ARTIFACTORY_APPS_REPO": "apps",
+            "ARTIFACTORY_APPS_PATH": "helios/main",
+        }), patch.object(transfer.requests, "get", side_effect=[listing, stream_resp]), \
+                patch.object(transfer.requests, "head", return_value=Mock(status_code=200, headers={"content-length": "3"})):
+            transfer.download(
+                path=None, name=None, last=False, _id=None, out=None,
+                out_dir=str(out_dir), version="421", variant="release", verify=True,
+            )
+        downloaded = out_dir / "qira-android-beta_2026_12_15-421.apk"
+        self.assertTrue(downloaded.is_file())
+        self.assertEqual(downloaded.read_bytes(), b"apk")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,6 +2,7 @@
 # All Rights Reserved.
 # Lenovo Confidential Restricted.
 
+import fnmatch
 import json
 import os
 import sys
@@ -17,6 +18,8 @@ import requests
 
 from adrive.config import (
     CHUNK,
+    DEFAULT_APK_PATTERN,
+    DEFAULT_APK_VARIANT,
     require_basic_auth,
     resolve_config,
     resolve_repo_path,
@@ -196,9 +199,13 @@ def download(
     item_path_arg: Optional[str] = None,
     from_json: Optional[str] = None,
     out_dir: Optional[str] = None,
+    version: Optional[str] = None,
+    variant: Optional[str] = None,
+    app_path: Optional[str] = None,
+    pattern: Optional[str] = None,
 ):
     """Retrieve Artifact (GET /{repo}/{path}/{filename}) with progress."""
-    from adrive.discovery import find_by_sha1_anywhere
+    from adrive.discovery import _matches_version, find_by_sha1_anywhere, find_latest_apk
 
     user, key = require_basic_auth()
 
@@ -216,6 +223,31 @@ def download(
         remote_sha1 = meta.get("sha1")
         remote_sha2 = meta.get("sha2")
         build_folder = meta.get("build_folder") or meta.get("software_folder")
+        submitted_at = meta.get("lastModified")
+    elif (
+        version
+        and not download_url
+        and not item_path_arg
+        and not name
+        and not _id
+        and path is None
+        and (app_path or variant or os.getenv("ARTIFACTORY_APPS_PATH"))
+    ):
+        meta = find_latest_apk(
+            pattern=pattern or DEFAULT_APK_PATTERN,
+            variant=variant or DEFAULT_APK_VARIANT,
+            base_url=base_url,
+            repo=repo,
+            app_path=app_path,
+            version=version,
+            emit_output=False,
+        )
+        download_url = meta.get("download_url")
+        item_path_arg = meta.get("path")
+        repo = repo or meta.get("repo")
+        remote_sha1 = meta.get("sha1")
+        remote_sha2 = meta.get("sha2")
+        build_folder = meta.get("software_folder")
         submitted_at = meta.get("lastModified")
 
     if download_url:
@@ -249,7 +281,29 @@ def download(
         else:
             p = resolve_repo_path(android_version, path)
 
-            if last and not name:
+            if version and not name:
+                list_url = f"{base_url}/api/storage/{repo}/{p}?list&deep=1&listFolders=0"
+                print(f"[download] Querying version '{version}' under {repo}/{p}...")
+                r = requests.get(list_url, auth=(user, key), timeout=60)
+                r.raise_for_status()
+                files = [
+                    e for e in r.json().get("files", [])
+                    if str(e.get("folder", "false")).lower() == "false"
+                    and e.get("uri")
+                    and _matches_version(e["uri"].lstrip("/"), version)
+                    and (not pattern or fnmatch.fnmatch(Path(e["uri"]).name.lower(), pattern.lower()))
+                ]
+                if not files:
+                    print(f"No files matching version '{version}' found under {repo}/{p}.", file=sys.stderr)
+                    sys.exit(5)
+                files.sort(key=lambda x: x.get("lastModified") or "", reverse=True)
+                selected = files[0]
+                name = selected["uri"].lstrip("/")
+                remote_sha1 = selected.get("sha1")
+                remote_sha2 = selected.get("sha2")
+                submitted_at = selected.get("lastModified")
+                print(f"[download] Selected versioned file: {name} (submitted: {submitted_at})")
+            elif last and not name:
                 list_url = f"{base_url}/api/storage/{repo}/{p}?list&deep=1&listFolders=0"
                 print(f"[download] Querying latest file under {repo}/{p}...")
                 r = requests.get(list_url, auth=(user, key), timeout=60)
@@ -267,7 +321,7 @@ def download(
 
         if not name:
             print(
-                "Must provide --name, --id, --last, --download-url, --item-path, or --from-json",
+                "Must provide --name, --id, --last, --version, --download-url, --item-path, or --from-json",
                 file=sys.stderr,
             )
             sys.exit(3)

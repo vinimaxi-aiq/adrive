@@ -4,6 +4,7 @@
 
 import fnmatch
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Optional
@@ -289,6 +290,23 @@ def find_latest_build(
     sys.exit(5)
 
 
+def _matches_version(rel_uri: str, version: str) -> bool:
+    """Match a build/version token (e.g. '421') against a file stem or folder name."""
+    target = (version or "").strip().lower()
+    if not target:
+        return True
+    cleaned = rel_uri.strip("/")
+    if not cleaned:
+        return False
+    parts = [p.lower() for p in cleaned.split("/") if p]
+    filename = parts[-1]
+    stem = Path(filename).stem.lower()
+    pattern = re.compile(rf"(?:^|[-_]){re.escape(target)}(?:$|[-_])")
+    if filename == target or pattern.search(stem):
+        return True
+    return any(pattern.search(part) for part in parts[:-1])
+
+
 def find_latest_apk(
     pattern: str = DEFAULT_APK_PATTERN,
     variant: str = DEFAULT_APK_VARIANT,
@@ -296,19 +314,25 @@ def find_latest_apk(
     repo: Optional[str] = None,
     app_path: Optional[str] = None,
     as_json: bool = True,
+    version: Optional[str] = None,
+    emit_output: bool = True,
 ) -> dict:
     """
-    Find an APK inside the single most recent software folder under {repo}/{app_path}.
-    Looks strictly under {newest_folder}/android/{variant}/ (default: debug).
-    Does NOT fall back to older software folders or other variants; logs and exits 5 if missing.
+    Find an APK under {repo}/{app_path}/.../android/{variant}/.
+    When version is None, looks strictly inside the single most recent software folder.
+    When version is provided, scans software folders newest-first for a matching version.
     """
     user, key = require_basic_auth()
     base_url, repo, resolved_app_path = resolve_apps_config(base_url, repo, app_path)
     variant_norm = variant.strip().lower()
+    version_norm = version.strip() if version and version.strip() else None
 
     url = f"{base_url}/api/storage/{repo}/{resolved_app_path}?list&deep=1&listFolders=0"
     print(
-        f"[discover-apk] Querying {repo}/{resolved_app_path} (variant='{variant_norm}', pattern='{pattern}')...",
+        f"[discover-apk] Querying {repo}/{resolved_app_path} "
+        f"(variant='{variant_norm}', pattern='{pattern}'"
+        + (f", version='{version_norm}'" if version_norm else "")
+        + ")...",
         file=sys.stderr,
     )
     r = requests.get(url, auth=(user, key), timeout=60)
@@ -343,42 +367,75 @@ def find_latest_apk(
         key=lambda kv: max((item.get("lastModified") or "" for item in kv[1]), default=""),
         reverse=True,
     )
-    newest_folder, folder_files = sorted_folders[0]
-    newest_submitted = max((item.get("lastModified") or "" for item in folder_files), default="unknown")
 
-    print(
-        f"[discover-apk] Scanned {len(files)} file(s) across {len(folders)} software folder(s); "
-        f"newest folder is '{newest_folder}' (submitted: {newest_submitted}).",
-        file=sys.stderr,
-    )
+    if version_norm is None:
+        newest_folder, folder_files = sorted_folders[0]
+        newest_submitted = max((item.get("lastModified") or "" for item in folder_files), default="unknown")
 
-    expected_prefix = f"{newest_folder}/android/{variant_norm}/".lower()
-    available_variants: set[str] = set()
-    matches: list[dict] = []
-
-    for item in folder_files:
-        rel_uri = item["uri"].lstrip("/")
-        parts = rel_uri.split("/")
-        if len(parts) >= 4 and parts[1].lower() == "android":
-            available_variants.add(parts[2].lower())
-
-        if rel_uri.lower().startswith(expected_prefix) and fnmatch.fnmatch(
-            Path(rel_uri).name.lower(), pattern.lower()
-        ):
-            matches.append(item)
-
-    if not matches:
-        avail_str = ", ".join(sorted(available_variants)) if available_variants else "none"
         print(
-            f"[discover-apk] ERROR: No '{pattern}' found in '{newest_folder}/android/{variant_norm}/' "
-            f"(submitted: {newest_submitted}). Available android variants in '{newest_folder}': {avail_str}. "
-            "Aborting without fallback.",
+            f"[discover-apk] Scanned {len(files)} file(s) across {len(folders)} software folder(s); "
+            f"newest folder is '{newest_folder}' (submitted: {newest_submitted}).",
             file=sys.stderr,
         )
-        sys.exit(5)
 
-    matches.sort(key=lambda item: item.get("lastModified") or "", reverse=True)
-    best = matches[0]
+        expected_prefix = f"{newest_folder}/android/{variant_norm}/".lower()
+        available_variants: set[str] = set()
+        matches: list[dict] = []
+
+        for item in folder_files:
+            rel_uri = item["uri"].lstrip("/")
+            parts = rel_uri.split("/")
+            if len(parts) >= 4 and parts[1].lower() == "android":
+                available_variants.add(parts[2].lower())
+
+            if rel_uri.lower().startswith(expected_prefix) and fnmatch.fnmatch(
+                Path(rel_uri).name.lower(), pattern.lower()
+            ):
+                matches.append(item)
+
+        if not matches:
+            avail_str = ", ".join(sorted(available_variants)) if available_variants else "none"
+            print(
+                f"[discover-apk] ERROR: No '{pattern}' found in '{newest_folder}/android/{variant_norm}/' "
+                f"(submitted: {newest_submitted}). Available android variants in '{newest_folder}': {avail_str}. "
+                "Aborting without fallback.",
+                file=sys.stderr,
+            )
+            sys.exit(5)
+
+        matches.sort(key=lambda item: item.get("lastModified") or "", reverse=True)
+        best = matches[0]
+        selected_folder = newest_folder
+    else:
+        print(
+            f"[discover-apk] Scanning {len(files)} file(s) across {len(folders)} software folder(s) "
+            f"for version '{version_norm}'...",
+            file=sys.stderr,
+        )
+        best = None
+        selected_folder = ""
+        for folder_name, folder_files in sorted_folders:
+            expected_prefix = f"{folder_name}/android/{variant_norm}/".lower()
+            folder_matches = [
+                item for item in folder_files
+                if (rel := item["uri"].lstrip("/")).lower().startswith(expected_prefix)
+                and fnmatch.fnmatch(Path(rel).name.lower(), pattern.lower())
+                and _matches_version(rel, version_norm)
+            ]
+            if folder_matches:
+                folder_matches.sort(key=lambda item: item.get("lastModified") or "", reverse=True)
+                best = folder_matches[0]
+                selected_folder = folder_name
+                break
+
+        if best is None:
+            print(
+                f"[discover-apk] ERROR: No '{pattern}' matching version '{version_norm}' found under "
+                f"{repo}/{resolved_app_path}/*/android/{variant_norm}/.",
+                file=sys.stderr,
+            )
+            sys.exit(5)
+
     rel_uri = best["uri"].lstrip("/")
     item_path = f"{resolved_app_path}/{rel_uri}"
     size_bytes = int(best.get("size", 0)) if isinstance(best.get("size"), (int, str)) else 0
@@ -386,7 +443,7 @@ def find_latest_apk(
     result = {
         "repo": repo,
         "app_path": resolved_app_path,
-        "software_folder": newest_folder,
+        "software_folder": selected_folder,
         "variant": variant_norm,
         "filename": Path(rel_uri).name,
         "path": item_path,
@@ -398,22 +455,23 @@ def find_latest_apk(
         "sha2": best.get("sha2"),
     }
     print(
-        f"[discover-apk] Selected APK '{result['filename']}' from '{newest_folder}' "
+        f"[discover-apk] Selected APK '{result['filename']}' from '{selected_folder}' "
         f"(submitted: {result['lastModified']}, variant={variant_norm}, size={result['size_human']}).",
         file=sys.stderr,
     )
-    if as_json:
-        print(json.dumps(result, indent=2))
-    else:
-        print(f"Repository:       {result['repo']}")
-        print(f"App Path:         {result['app_path']}")
-        print(f"Software Folder:  {result['software_folder']}")
-        print(f"Variant:          {result['variant']}")
-        print(f"File:             {result['filename']}")
-        print(f"Artifactory Path: {result['repo']}/{result['path']}")
-        print(f"Download URL:     {result['download_url']}")
-        print(f"Size:             {result['size_human']} ({result['size']} bytes)")
-        print(f"Submitted:        {result['lastModified']}")
-        print(f"SHA1:             {result['sha1']}")
-        print(f"SHA2:             {result['sha2']}")
+    if emit_output:
+        if as_json:
+            print(json.dumps(result, indent=2))
+        else:
+            print(f"Repository:       {result['repo']}")
+            print(f"App Path:         {result['app_path']}")
+            print(f"Software Folder:  {result['software_folder']}")
+            print(f"Variant:          {result['variant']}")
+            print(f"File:             {result['filename']}")
+            print(f"Artifactory Path: {result['repo']}/{result['path']}")
+            print(f"Download URL:     {result['download_url']}")
+            print(f"Size:             {result['size_human']} ({result['size']} bytes)")
+            print(f"Submitted:        {result['lastModified']}")
+            print(f"SHA1:             {result['sha1']}")
+            print(f"SHA2:             {result['sha2']}")
     return result

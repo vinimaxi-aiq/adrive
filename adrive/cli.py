@@ -74,6 +74,11 @@ def build_parser() -> argparse.ArgumentParser:
     dl.add_argument("--id", help="SHA1 id (resolve via REST Checksum Search across entire repo)")
     dl.add_argument("--last", action="store_true",
                     help="Download most recent file under Android version (and optional --path)")
+    dl.add_argument("--version", help="Download artifact matching a version/build token (e.g. 421)")
+    dl.add_argument("--app-path", default=None, help="Base subpath inside apps repo when downloading APK by --version")
+    dl.add_argument("--variant", choices=list(APK_VARIANTS), default=None,
+                    help="APK build variant under android/ when downloading by --version")
+    dl.add_argument("--pattern", default=None, help="Filename glob filter when downloading by --version")
     dl.add_argument("--out", help="Output file path or directory")
     dl.add_argument("--out-dir", help="Designated output directory (keeps remote filename)")
     dl.add_argument("--download-url", help="Full Artifactory download_url (e.g. from find-latest JSON)")
@@ -98,6 +103,10 @@ def build_parser() -> argparse.ArgumentParser:
         item_path_arg=a.item_path,
         from_json=a.from_json,
         out_dir=a.out_dir,
+        version=a.version,
+        variant=a.variant,
+        app_path=a.app_path,
+        pattern=a.pattern,
     ))
 
     # verify
@@ -167,6 +176,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_APK_PATTERN,
         help=f"APK filename glob pattern (default: {DEFAULT_APK_PATTERN})",
     )
+    apk.add_argument(
+        "--version",
+        default=None,
+        help="Optional build/version token to match across software folders (e.g. 421)",
+    )
     apk.add_argument("--json", dest="as_json", action="store_true", default=True, help="Output result as JSON (default)")
     apk.add_argument("--text", dest="as_json", action="store_false", help="Output human-readable text instead of JSON")
     apk.set_defaults(func=lambda a: find_latest_apk(
@@ -176,6 +190,7 @@ def build_parser() -> argparse.ArgumentParser:
         repo=a.repo,
         app_path=a.app_path,
         as_json=a.as_json,
+        version=a.version,
     ))
 
     return p
